@@ -25,6 +25,65 @@ const LIMITS = {
 };
 
 /**
+ * 社区展墙的卡片栅格。
+ *
+ * 这里**没有**「一页几张」这种固定数字 —— 抽屉是可以拖宽拖窄的，写死一个数就会出现
+ * 「窄的时候一页 4 张刚好、宽的时候一页 4 张只占半屏」。所以一页几张由**宽度算出来**：
+ * 能排几列 × 两行。默认宽度（560px 的抽屉）下算出来正好 4 张，看起来就是他要的那个效果。
+ *
+ * minCard / gap 必须和 `public/css/styles.css` 里 `.cards` 的
+ * `repeat(auto-fill, minmax(196px, 1fr))` + `gap: 16px` 一致；
+ * `test/ui.test.js` 会拿这两个数对着 CSS 校验，防止一头改了另一头没改。
+ */
+const COMMUNITY_GRID = {
+  minCard: 196,
+  gap: 16,
+  rows: 2,
+  // 量不出宽度时按两列算 —— 也就是默认宽度下那副「4 张」的样子
+  defaultColumns: 2,
+};
+
+/** 这个宽度下能排几列（和 CSS auto-fill 的算法一样：放得下几张 196px 的卡） */
+function communityColumns(widthPx, grid) {
+  const g = grid || COMMUNITY_GRID;
+  const width = Number(widthPx);
+  if (!Number.isFinite(width) || width <= 0) return g.defaultColumns || 2;
+  return Math.max(1, Math.floor((width + g.gap) / (g.minCard + g.gap)));
+}
+
+/** 一页放几行 */
+function communityRows(options) {
+  const o = options || {};
+  return Math.max(1, Math.trunc(Number(o.rows) || COMMUNITY_GRID.rows));
+}
+
+/**
+ * 已经知道「排了几列」时，一页放几张 = 列 × 行。
+ *
+ * 界面上更愿意用这个：列数是浏览器给的**真实**结果
+ * （`getComputedStyle(list).gridTemplateColumns`，auto-fill 已经算好了），
+ * 拿它乘行数，就不会和眼睛看到的排版打架。
+ */
+function communityPageSizeForColumns(columns, options) {
+  const g = (options && options.grid) || COMMUNITY_GRID;
+  const n = Number(columns);
+  const cols = Number.isFinite(n) && n > 0 ? Math.trunc(n) : g.defaultColumns || 2;
+  return Math.max(1, cols * communityRows(options));
+}
+
+/**
+ * 一页放几张 = 列数 × 行数。
+ *
+ * @param {number} widthPx 卡片区可用的宽度（已经扣掉左右内边距）
+ * @param {object} [options] { grid, rows } —— 一般不用传，测试里方便造边界情况
+ */
+function communityPageSize(widthPx, options) {
+  const o = options || {};
+  const grid = o.grid || COMMUNITY_GRID;
+  return communityPageSizeForColumns(communityColumns(widthPx, grid), o);
+}
+
+/**
  * 尺寸表：一个比例一行，三档清晰度。
  * 数字全部照抄平台文档的常用组合，别自己编 —— 平台对边长、比例、总像素都有硬约束。
  */
@@ -298,6 +357,30 @@ function sizeRuleOf(model) {
   return { kind: 'fixed', allowed: rule.allowed.slice(), note: rule.note };
 }
 
+/**
+ * 套用配方时「画面描述」该变成什么。
+ *
+ * 规矩只有三条，但每条都踩过坑：
+ *   1. 配方自带描述 → **直接换掉**。以前是往后追加，点第二个配方就把上一个配方的词
+ *      留在里面，拼出来的提示词既不干净、也说不清是谁的。
+ *   2. 这次配的方没有描述，而框里正好是上一个配方填的那段 → 清空，别留着别人的词。
+ *   3. 其余情况（框里是用户自己打的字）→ 原样不动。谁手写的字都不该被悄悄抹掉。
+ *
+ * 纯函数，前后端共用一份（浏览器和测试用的是同一段代码，不会各写一遍然后漂移）。
+ *
+ * @param {string} current 现在框里的内容
+ * @param {string} injected 上一次由配方填进去的那段
+ * @param {string} extra 这次配方的描述
+ */
+function nextPresetPrompt(current, injected, extra) {
+  const cur = String(current == null ? '' : current);
+  const had = String(injected == null ? '' : injected).trim();
+  const next = String(extra == null ? '' : extra).trim();
+  if (next) return next;
+  if (had && cur.trim() === had) return '';
+  return cur;
+}
+
 /** 界面初始化要用的预设（尺寸 / 风格 / 画质 / 限制） */
 function listPresets() {
   return {
@@ -340,6 +423,12 @@ const API = {
   ratioLabel,
   composePrompt,
   buildRequest,
+  nextPresetPrompt,
+  COMMUNITY_GRID,
+  communityColumns,
+  communityRows,
+  communityPageSizeForColumns,
+  communityPageSize,
   listPresets,
   sizeOf,
   cleanPrompt,

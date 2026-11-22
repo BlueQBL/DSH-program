@@ -111,6 +111,36 @@ async function withStore(fn) {
       not(hot.items[0].recordId === 'img_newest', '不是最新的那张，而是最热的');
     });
 
+    await group('分页：limit / offset 各取一段，recordIds 给全量', async () => {
+      // 前面已经有几张了，再补到 5 张，按 2 张一页取
+      for (let i = 0; i < 3; i += 1) {
+        await sleep(4);
+        store.add({ recordId: `img_p${i}`, file: `img_p${i}.png` });
+      }
+      const all = store.list({ limit: 60 });
+      const total = all.total;
+      ok(total >= 5, `总共 ${total} 张`);
+
+      const p1 = store.list({ limit: 2, offset: 0 });
+      const p2 = store.list({ limit: 2, offset: 2 });
+      eq(p1.items.length, 2, '第一页 2 张');
+      eq(p2.items.length, 2, '第二页 2 张');
+      eq(p1.total, total, '每页都带回总数');
+      eq(p1.limit, 2, '回显 limit');
+      eq(p2.offset, 2, '回显 offset');
+      ok(!p1.items.some((a) => p2.items.some((b) => b.id === a.id)), '两页不重叠');
+      eq(p1.items[0].id, all.items[0].id, '第一页从最新的开始（和 sort=new 一致）');
+
+      // 「已分享」小标要认全量，不能只看这一页
+      eq(p1.recordIds.length, total, 'recordIds 是全量，不是当前页');
+      ok(p1.recordIds.includes('img_p0'), '别的页上的也在里面');
+
+      // 越界的那一页是空的，但总数照给（前端据此退回一页）
+      const beyond = store.list({ limit: 2, offset: total + 4 });
+      eq(beyond.items.length, 0, '越界页没有条目');
+      eq(beyond.total, total, '总数仍然正确');
+    });
+
     await group('撤下：按条目 / 按图片 / 全清', async () => {
       eq(store.removeByRecord('img_newest'), 1, '按图片撤下返回条数');
       const entry = store.list({}).items[0];

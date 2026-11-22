@@ -135,5 +135,69 @@ const Styles = require('../lib/styles.js');
     eq(Styles.listPresets().nOptions, undefined, '界面上没有 1/2/4 这一组按钮了');
   });
 
+  await group('套用配方时，描述是「换掉」而不是往后接', () => {
+    const A = 'studio portrait, 85mm lens, soft beauty light';
+    const B = 'product hero shot on pure white seamless background';
+    // 1. 配方自带描述 → 直接换成它的（连点两个配方不会累加）
+    eq(Styles.nextPresetPrompt('', '', A), A, '空框 → 填上配方描述');
+    eq(Styles.nextPresetPrompt(A, A, B), B, '已经有 A 时点 B → 只剩 B，不追加');
+    eq(Styles.nextPresetPrompt('我自己写的猫', A, B), B, '配方自带描述时以配方为准');
+    // 2. 这次配方没有描述，框里正好是上一套配方填的 → 清空
+    eq(Styles.nextPresetPrompt(A, A, ''), '', '上一套配方的词不该留着');
+    eq(Styles.nextPresetPrompt(A, A, undefined), '', '没给 extra 也算没有描述');
+    // 3. 用户自己打的字不动
+    eq(Styles.nextPresetPrompt('我自己写的猫', A, ''), '我自己写的猫', '手写的字保留');
+    eq(Styles.nextPresetPrompt('我自己写的猫', '', ''), '我自己写的猫', '从没用过配方时也保留');
+    // 4. 边界
+    eq(Styles.nextPresetPrompt(null, null, null), '', '全是空 → 空串，不炸');
+    eq(Styles.nextPresetPrompt('  A  ', '  A  ', ''), '', '前后空格不影响判断');
+  });
+
+  await group('社区一页几张：按宽度 / 列数算（列 × 两行），不是写死的数字', () => {
+    // 栅格参数和 css 里 .cards 是同一套（test/ui.test.js 会对着 CSS 校验这两个数）
+    eq(Styles.COMMUNITY_GRID.minCard, 196, '卡片最窄 196px');
+    eq(Styles.COMMUNITY_GRID.gap, 16, '卡片间距 16px');
+    eq(Styles.COMMUNITY_GRID.rows, 2, '一页两行');
+    eq(Styles.COMMUNITY_GRID.defaultColumns, 2, '量不出宽度时按两列');
+
+    // 默认宽度（560px 抽屉 → 卡片区约 519px）：两列两行 = 4 张，就是那个「看起来 4 张」的效果
+    eq(Styles.communityColumns(519), 2, '519px 排得下两列');
+    eq(Styles.communityPageSize(519), 4, '默认宽度下一页 4 张');
+
+    // 拖窄 / 拖宽都要跟着变，且不出现半张、不出现 0 张
+    eq(Styles.communityPageSize(340), 2, '拖很窄 → 一列两行 = 2 张');
+    eq(Styles.communityPageSize(760), 6, '拖宽 → 三列 = 6 张');
+    eq(Styles.communityPageSize(960), 8, '再宽 → 四列 = 8 张');
+    eq(Styles.communityPageSize(1300), 12, '再宽 → 六列 = 12 张');
+    ok(Styles.communityPageSize(1200) >= Styles.communityPageSize(519), '越宽放得越多');
+
+    // 量不出来的时候（抽屉还没打开）给一个合理的默认值：就是那个 4 张
+    eq(Styles.communityPageSize(0), 4, '宽度为 0 → 按默认两列算');
+    eq(Styles.communityPageSize(undefined), 4, '没给宽度 → 同样');
+    eq(Styles.communityPageSize('abc'), 4, '给了个不是数字的东西 → 也不炸');
+
+    // 行数可以调（以后想一页三行，只改这里）
+    eq(Styles.communityPageSize(519, { rows: 3 }), 6, '两列三行 = 6 张');
+    eq(Styles.communityPageSize(519, { rows: 0 }), 4, '行数填错退回默认两行');
+
+    // 界面更愿意用「浏览器实际排了几列」这条路：给列数，算张数
+    eq(Styles.communityPageSizeForColumns(2), 4, '两列 → 4 张（默认宽度就是这个）');
+    eq(Styles.communityPageSizeForColumns(3), 6, '三列 → 6 张');
+    eq(Styles.communityPageSizeForColumns(4), 8, '四列 → 8 张');
+    eq(Styles.communityPageSizeForColumns(5, { rows: 3 }), 15, '列数 × 行数');
+    eq(Styles.communityPageSizeForColumns(0), 4, '列數量不出来 → 退回默认两列');
+    eq(Styles.communityPageSizeForColumns('abc'), 4, '给了个不是数字的东西 → 也不炸');
+
+    // 永远是个正整数，别让 limit 变成 0 或小数
+    [0, 1, 195, 196, 519, 99999].forEach((w) => {
+      const size = Styles.communityPageSize(w);
+      ok(Number.isInteger(size) && size >= 1, `${w}px → ${size} 张，是正整数`);
+    });
+    [0, 1, 2, 9].forEach((c) => {
+      const size = Styles.communityPageSizeForColumns(c);
+      ok(Number.isInteger(size) && size >= 2, `${c} 列 → ${size} 张，至少一行`);
+    });
+  });
+
   report('styles');
 })();

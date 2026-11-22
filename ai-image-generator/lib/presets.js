@@ -20,7 +20,12 @@ const Styles = require('./styles.js');
 const LIMITS = {
   count: 30,
   nameMax: 24,
-  extraMax: 300,
+  /*
+   * 配方里的「描述」就是一段提示词，长度上限跟界面上的描述框一致（2000）。
+   * 以前这里是 300 —— 那时它只当「附加词」用；现在它是整套配方的一部分：
+   * 存配方时会把当时的画面描述一起存下来，套用时直接换上去（见 app.js applyPreset）。
+   */
+  extraMax: 2000,
 };
 
 /** 内置配方：开箱即用的四套常用组合 */

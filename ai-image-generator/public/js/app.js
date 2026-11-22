@@ -20,6 +20,8 @@
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
   const PREF_KEY = 'lan-shai:prefs';
+  // 一次从服务端取多少条历史（服务端 list 的上限就是 200）；取不完时界面会说明「只显示最近 N 张」
+  const HISTORY_LIMIT = 200;
 
   const state = {
     presets: null,
@@ -44,8 +46,11 @@
     // 印相配方（内置 + 自己存的）
     recipes: { builtin: [], saved: [] },
     activePresetId: '',
-    // 社区
-    community: { sort: 'new', items: [], total: 0 },
+    // 上一次由配方填进「画面描述」的那段词：用来判断框里的字是配方填的还是用户自己写的
+    presetText: '',
+    // 社区（一页几张按抽屉实际宽度算：能排几列 × 两行，见 communityPageSizeNow()）
+    // pageSize 先留 null：第一次量出来之前没有「张数」这个概念
+    community: { sort: 'new', items: [], total: 0, page: 1, pageSize: null },
     shareRecord: null,
     sharedRecordIds: new Set(),
     // 看大图的缩放
@@ -252,6 +257,14 @@
     renderPresets();
   }
 
+  /** 优化过的痕迹一起清掉（「还原原文」按钮 + 记住的原文） */
+  function clearOptimizeState() {
+    state.optimizedFrom = '';
+    const revert = $('#revert-prompt');
+    if (revert) revert.hidden = true;
+    setNote('#optimize-note', '');
+  }
+
   /* ── 印相配方（预设） ─────────────────────────────────── */
 
   function renderPresets() {
@@ -274,7 +287,15 @@
     });
   }
 
-  /** 套用一个配方：风格 / 画幅 / 清晰度 / 画质 / 模型 +（可选）附加词 */
+  /**
+   * 套用一个配方：风格 / 画幅 / 清晰度 / 画质 / 模型 + 描述。
+   *
+   * 描述是**替换**不是追加：配方自带的那段词就是这张图的描述；点第二个配方还留着
+   * 上一个配方的词，拼出来的提示词既不干净、也说不清是谁的。
+   * 具体怎么换由 Styles.nextPresetPrompt() 决定（纯函数，有测试钉着）：
+   * 配方有描述就用它的；没有描述而框里正好是上一套配方填的，就清空；
+   * 框里是用户自己打的字，就不动。
+   */
   function applyPreset(preset) {
     if (!preset) return;
     state.styleId = preset.styleId;
@@ -282,24 +303,29 @@
     state.tier = preset.tier;
     state.quality = preset.quality;
     if (preset.model) state.modelId = preset.model;
-    if (preset.extra) {
-      const box = $('#prompt');
-      const current = box.value.trim();
-      if (current && !current.toLowerCase().includes(preset.extra.toLowerCase())) {
-        box.value = `${current}, ${preset.extra}`;
-      } else if (!current) {
-        box.value = preset.extra;
-      }
-      updatePromptCount();
-    }
+
+    const box = $('#prompt');
+    const applied = String(preset.extra || '').trim();
+    const hadInjected = Boolean(String(state.presetText || '').trim());
+    const nextText = Styles.nextPresetPrompt(box.value, state.presetText, preset.extra);
+    box.value = nextText;
+    // 描述被整段换掉了：「还原成优化前那句」已经没有意义，按钮跟着收掉
+    clearOptimizeState();
+    state.presetText = applied;
     state.activePresetId = preset.id;
+    updatePromptCount();
     renderChoosers();
     syncSelectionUi();
     renderPresets();
     updateSizeLine();
     syncFinalPrompt();
     savePrefs();
-    toast(`已套用「${preset.name}」`, 'ok', 2600);
+    const message = applied
+      ? `已套用「${preset.name}」，描述也换成了这套配方的`
+      : hadInjected && !nextText
+        ? `已套用「${preset.name}」，描述已清空（这套配方没有预设描述）`
+        : `已套用「${preset.name}」（你的描述保留）`;
+    toast(message, 'ok', 3200);
   }
 
   async function loadPresets() {
@@ -324,6 +350,8 @@
           tier: state.tier,
           quality: state.quality,
           model: state.modelId,
+          // 描述也算配方的一部分：存下来，套用时才能「一键回到那组设置」
+          extra: $('#prompt').value.trim(),
         },
       });
       state.recipes = { builtin: out.builtin || [], saved: out.saved || [] };
@@ -338,12 +366,39 @@
     try {
       const out = await Api.savedPresets.remove(id);
       state.recipes = { builtin: out.builtin || [], saved: out.saved || [] };
-      if (state.activePresetId === id) state.activePresetId = '';
+      // 删掉的正是当前选中的那套：把曝光台还原成初始状态。
+      // 否则会留下一副「配方已经没了、但它设的画幅/描述还在」的半截样子，
+      // 看的人会以为还有一套配方在生效。
+      if (state.activePresetId === id) {
+        resetConsoleToInitial();
+        toast('已删除这套配方，曝光台已还原成初始设置', 'ok', 3600);
+      } else {
+        toast('已删除这个预设', 'ok', 2400);
+      }
       renderPresets();
-      toast('已删除这个预设', 'ok', 2400);
     } catch (err) {
       toast(err.message || '删不掉', 'error', 5000);
     }
+  }
+
+  /** 曝光台回到「刚打开页面」的样子：空描述 + 默认画幅 / 清晰度 / 风格 / 画质 */
+  function resetConsoleToInitial() {
+    const preset = state.presets || {};
+    state.activePresetId = '';
+    state.presetText = '';
+    state.ratio = preset.defaultRatio || '1:1';
+    state.tier = preset.defaultTier || '1K';
+    state.styleId = preset.defaultStyle || 'photo';
+    state.quality = preset.defaultQuality || 'medium';
+    const box = $('#prompt');
+    box.value = '';
+    clearOptimizeState();
+    updatePromptCount();
+    renderChoosers();
+    syncSelectionUi();
+    updateSizeLine();
+    syncFinalPrompt();
+    savePrefs();
   }
 
   /** 只刷新「选中的是哪个」的视觉状态（不重建 DOM） */
@@ -628,6 +683,45 @@
     $('#sheet-size').textContent = list.bytes ? `· ${formatBytes(list.bytes)}` : '';
     $('#history-count').textContent = String(list.count || 0);
     $('#empty').hidden = state.records.length > 0;
+    // 数字是「一共多少张」，但页面上只画得下取回来的这些 —— 两者不一致时必须说清楚
+    syncHistoryNote();
+  }
+
+  /**
+   * 历史抽屉里那行说明：只在「说的数字和看到的张数不一样」时出现。
+   * 不说清楚的话，用户会以为图丢了（总 300 张、页面只有最近 200 张这件事得讲明白）。
+   */
+  function syncHistoryNote(query, total, shown) {
+    const note = $('#history-note');
+    if (!note) return;
+    const keyword = query === undefined ? currentHistoryQuery() : query;
+    const all = Number(total === undefined ? (state.stats && state.stats.count) || 0 : total) || 0;
+    const rows = Number(shown === undefined ? state.records.length : shown) || 0;
+    if (keyword && all > rows) {
+      note.textContent = `匹配 ${all} 张，只列出前 ${rows} 张 —— 把关键词写具体一点`;
+      note.hidden = false;
+      return;
+    }
+    if (!keyword && all > rows) {
+      note.textContent = `历史共 ${all} 张，这里显示最近 ${rows} 张（更早的用上面搜索）`;
+      note.hidden = false;
+      return;
+    }
+    note.textContent = '';
+    note.hidden = true;
+  }
+
+  function currentHistoryQuery() {
+    const box = $('#history-search');
+    return box ? box.value.trim() : '';
+  }
+
+  /** 有没有浮层开着（分享框 / 看大图 / 历史 / 社区）：开着就别让快捷键去点「曝光」 */
+  function anyOverlayOpen() {
+    return ['#share-dialog', '#viewer', '#history-drawer', '#community-drawer'].some((sel) => {
+      const el = $(sel);
+      return el && !el.hidden;
+    });
   }
 
   /** 把新记录塞到相纸最前面 */
@@ -836,7 +930,7 @@
 
   async function loadHistory() {
     try {
-      const out = await Api.history.list({ limit: 60 });
+      const out = await Api.history.list({ limit: HISTORY_LIMIT });
       state.stats = out.stats || { count: out.total, bytes: 0 };
       state.records = out.items.slice();
       state.byId = new Map(state.records.map((r) => [r.id, r]));
@@ -873,7 +967,8 @@
         bytes: state.stats ? state.stats.bytes : 0,
       };
       updateCounts();
-      renderHistoryList();
+      // 保着搜索词：删完之后列表不该突然变回「全部」
+      renderHistoryList(currentHistoryQuery());
       if (state.viewer && state.viewer.id === id) closeViewer();
       loadCommunity(state.community.sort);
       toast('已删除', 'ok');
@@ -893,7 +988,10 @@
       state.stats = { count: 0, bytes: 0 };
       $('#frames').innerHTML = '';
       updateCounts();
-      renderHistoryList();
+      renderHistoryList(currentHistoryQuery());
+      // 清空历史时服务端把挂到社区的那几条也撤了，这里同步一下数字与展墙
+      state.sharedRecordIds = new Set();
+      loadCommunity(state.community.sort, 1);
       toast(`已清空 ${out.removed || 0} 张`, 'ok');
     } catch (err) {
       toast(err.message || '清空失败', 'error');
@@ -919,20 +1017,31 @@
     return el;
   }
 
+  // 搜索是「输入 → 打接口 → 渲染」：慢的那次不能盖掉快的（改了关键词却看到旧结果最迷惑）
+  let historyReqSeq = 0;
+
   async function renderHistoryList(query) {
     const list = $('#history-list');
     const empty = $('#history-empty');
+    const seq = (historyReqSeq += 1);
     let items;
+    let matched = 0;
     if (query) {
       try {
-        const out = await Api.history.list({ q: query, limit: 60 });
+        const out = await Api.history.list({ q: query, limit: HISTORY_LIMIT });
+        if (seq !== historyReqSeq) return; // 已经有更新的搜索在跑
         items = out.items;
+        matched = Number(out.total) || items.length;
       } catch {
+        if (seq !== historyReqSeq) return;
         items = state.records.filter((r) => `${r.prompt} ${r.model}`.toLowerCase().includes(String(query).toLowerCase()));
+        matched = items.length;
       }
     } else {
       items = state.records.slice().sort((a, b) => b.createdAt - a.createdAt);
+      matched = (state.stats && state.stats.count) || items.length;
     }
+    if (seq !== historyReqSeq) return;
     list.innerHTML = '';
     items.forEach((record) => {
       state.byId.set(record.id, record);
@@ -940,6 +1049,7 @@
       list.appendChild(histRow(record));
     });
     empty.hidden = items.length > 0;
+    syncHistoryNote(query, matched, items.length);
   }
 
   function openDrawer() {
@@ -952,6 +1062,141 @@
   function closeDrawer() {
     $('#history-drawer').hidden = true;
     if (state.lastFocus && state.lastFocus.focus) state.lastFocus.focus();
+  }
+
+  /* ── 抽屉宽度：拖左沿把手改，宽度记在本地 ───────────────── */
+
+  /*
+   * 为什么不写死宽度：历史是清单，窄一点看得清；社区是展墙，宽一点才铺得开。
+   * 这个偏好只有用户自己知道，所以做成可拖 + 记住。
+   * 实现上用 CSS 变量 `--drawer-w`（见 styles.css 顶部 .drawer），
+   * 拖动只改变量，不动布局逻辑。
+   */
+  const DRAWER_DOM = { history: '#history-drawer', community: '#community-drawer' };
+  const DRAWER_DEFAULTS = { history: 440, community: 560 };
+  const DRAWER_MIN = 320;
+  const DRAWER_MAX = 1100;
+  const drawerWidthKey = (key) => `lan-shai:drawer-w:${key}`;
+
+  /** 允许的最大宽度：给左边留点相纸，别让抽屉变成全屏 */
+  function drawerMaxWidth() {
+    return Math.max(DRAWER_MIN, Math.min(DRAWER_MAX, Math.round(window.innerWidth * 0.92)));
+  }
+
+  /** 设宽（并收进允许范围）；返回真正生效的像素值 */
+  function applyDrawerWidth(key, px) {
+    const el = $(DRAWER_DOM[key]);
+    if (!el) return 0;
+    const width = Math.max(DRAWER_MIN, Math.min(drawerMaxWidth(), Math.round(Number(px) || 0)));
+    el.style.setProperty('--drawer-w', `${width}px`);
+    return width;
+  }
+
+  /** 恢复默认：清掉行内变量和本地记录，回到 CSS 里的默认宽度 */
+  function resetDrawerWidth(key) {
+    const el = $(DRAWER_DOM[key]);
+    if (el) el.style.removeProperty('--drawer-w');
+    try {
+      window.localStorage.removeItem(drawerWidthKey(key));
+    } catch {
+      /* 隐私模式下存不了，不影响本次 */
+    }
+  }
+
+  function saveDrawerWidth(key, width) {
+    try {
+      window.localStorage.setItem(drawerWidthKey(key), String(width));
+    } catch {
+      /* 同上 */
+    }
+  }
+
+  function restoreDrawerWidths() {
+    Object.keys(DRAWER_DEFAULTS).forEach((key) => {
+      let saved = 0;
+      try {
+        saved = Number(window.localStorage.getItem(drawerWidthKey(key))) || 0;
+      } catch {
+        saved = 0;
+      }
+      if (saved) applyDrawerWidth(key, saved);
+    });
+  }
+
+  function bindDrawerResize() {
+    $$('.drawer__grip').forEach((grip) => {
+      const key = grip.dataset.grip;
+      const panel = grip.parentElement;
+      let dragging = false;
+      let startX = 0;
+      let startWidth = 0;
+
+      const currentWidth = () => Math.round(panel.getBoundingClientRect().width);
+
+      const finish = (event) => {
+        if (!dragging) return;
+        dragging = false;
+        grip.classList.remove('drawer__grip--active');
+        document.body.classList.remove('drawer-resizing');
+        if (event && grip.hasPointerCapture && grip.hasPointerCapture(event.pointerId)) {
+          grip.releasePointerCapture(event.pointerId);
+        }
+        saveDrawerWidth(key, currentWidth());
+        // 抽屉变宽/变窄 → 社区列表能排的列数变了 → 每页张数重算（变了才重取）
+        syncCommunityPageSize();
+      };
+
+      grip.addEventListener('pointerdown', (event) => {
+        if (event.button !== 0) return;
+        // 不 preventDefault 的话会在拖动时选中标题文字
+        event.preventDefault();
+        dragging = true;
+        startX = event.clientX;
+        startWidth = currentWidth();
+        grip.classList.add('drawer__grip--active');
+        document.body.classList.add('drawer-resizing');
+        grip.focus();
+        grip.setPointerCapture(event.pointerId);
+      });
+
+      grip.addEventListener('pointermove', (event) => {
+        if (!dragging) return;
+        // 把手在面板左沿：往左拖 = 变宽
+        applyDrawerWidth(key, startWidth + (startX - event.clientX));
+      });
+
+      grip.addEventListener('pointerup', finish);
+      grip.addEventListener('pointercancel', finish);
+
+      // 双击回默认，别让人拖坏了没退路
+      grip.addEventListener('dblclick', () => {
+        resetDrawerWidth(key);
+        toast(`已恢复默认宽度（${DRAWER_DEFAULTS[key]}px）`, 'ok', 2400);
+      });
+
+      // 键盘：左右箭头一档 24px，Home 回默认（把手可以 Tab 到）
+      grip.addEventListener('keydown', (event) => {
+        if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+          event.preventDefault();
+          const step = event.key === 'ArrowLeft' ? 24 : -24;
+          saveDrawerWidth(key, applyDrawerWidth(key, currentWidth() + step));
+        } else if (event.key === 'Home') {
+          event.preventDefault();
+          resetDrawerWidth(key);
+        }
+      });
+    });
+
+    // 窗口变窄时，把已经设过的宽度重新收进允许范围（不然会溢出屏幕）
+    window.addEventListener('resize', () => {
+      Object.keys(DRAWER_DEFAULTS).forEach((key) => {
+        const el = $(DRAWER_DOM[key]);
+        if (!el) return;
+        const set = el.style.getPropertyValue('--drawer-w');
+        if (set) applyDrawerWidth(key, parseFloat(set));
+      });
+      syncCommunityPageSize();
+    });
   }
 
   /* ── 看大图 ───────────────────────────────────────────── */
@@ -1163,7 +1408,8 @@
       state.sharedRecordIds.add(record.id);
       closeShare();
       renderFramesBadges();
-      await loadCommunity(state.community.sort);
+      // 刚挂上去的是最新的一条，回第一页才看得见（不然停在第三页会以为没成功）
+      await loadCommunity(state.community.sort, 1);
       toast(out.updated ? '分享信息已更新' : '已挂到社区墙上', 'ok');
     } catch (err) {
       toast(err.message || '分享失败', 'error', 7000);
@@ -1175,7 +1421,6 @@
 
   /** 分享之后要更新相纸上的「已分享」小标 */
   function renderFramesBadges() {
-    const records = state.records.slice().sort((a, b) => b.createdAt - a.createdAt);
     const frames = $$('#frames .frame[data-id]');
     frames.forEach((frame) => {
       const record = state.byId.get(frame.dataset.id);
@@ -1193,18 +1438,108 @@
         if (badge) badge.remove();
       }
     });
-    void records;
   }
 
-  async function loadCommunity(sort) {
+  /**
+   * 社区列表现在这个宽度下，一页放几张。
+   *
+   * 取的是**浏览器实际排了几列**（`gridTemplateColumns` 是 auto-fill 算完的结果），
+   * 再乘行数 —— 这样「每页张数」和眼睛看到的排版永远一致。
+   * 量不出来（抽屉还没打开）时退回按宽度估，估算结果就是默认宽度那副「4 张」的样子。
+   */
+  function communityPageSizeNow() {
+    const list = $('#community-list');
+    if (!list) return Styles.communityPageSizeForColumns(0);
+    const columns = communityColumnsNow(list);
+    if (columns > 0) return Styles.communityPageSizeForColumns(columns);
+    const style = window.getComputedStyle(list);
+    const available =
+      list.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0);
+    return Styles.communityPageSize(available);
+  }
+
+  /** 这一屏排了几列：问浏览器（auto-fill 已经算好了），量不出来返回 0 */
+  function communityColumnsNow(list) {
+    const el = list || $('#community-list');
+    if (!el) return 0;
+    const tracks = window.getComputedStyle(el).gridTemplateColumns || '';
+    // 还没解析成实际列宽（'none' / 或者原样返回 'repeat(auto-fill, minmax(...))'）时，
+    // 数不出列数，交给调用方按宽度估算
+    if (!tracks || tracks === 'none' || /minmax\(|repeat\(/.test(tracks)) return 0;
+    return tracks.split(/\s+/).filter((t) => t && parseFloat(t) > 0).length;
+  }
+
+  /**
+   * 抽屉宽度一变（拖动 / 打开 / 窗口缩放），每页张数就可能变：
+   * 变了就回第一页重新取。
+   */
+  function syncCommunityPageSize() {
+    if ($('#community-drawer').hidden) return;
+    const next = communityPageSizeNow();
+    if (next === state.community.pageSize) return;
+    loadCommunity(state.community.sort, 1);
+  }
+
+  let communityGridObserver = null;
+
+  /**
+   * 盯着社区列表自己的尺寸：拖宽拖窄、打开抽屉、窗口缩放，都只需要这一处。
+   *
+   * 之前只挂在「拖拽结束」上，一旦 pointerup 没落在把手上（或者用户是双击/键盘改的宽度），
+   * 分页就停在旧张数上 —— 显示跟着 CSS 变了，分页没变，对不上。ResizeObserver 不会漏。
+   */
+  function watchCommunityGrid() {
+    const list = $('#community-list');
+    if (!list || typeof window.ResizeObserver !== 'function') return;
+    if (communityGridObserver) communityGridObserver.disconnect();
+    let timer = 0;
+    communityGridObserver = new window.ResizeObserver(() => {
+      clearTimeout(timer);
+      // 拖动时尺寸每帧都在变，抖一下再算，免得连着发一串请求
+      timer = setTimeout(() => syncCommunityPageSize(), 140);
+    });
+    communityGridObserver.observe(list);
+  }
+
+  // 拖动时可能连着发几次请求：只让「最后一次」的结果落地，免得旧响应把新状态盖回去
+  let communityReqSeq = 0;
+
+  async function loadCommunity(sort, page) {
+    const nextSort = sort || state.community.sort;
+    const pageSize = communityPageSizeNow();
+    if (pageSize !== state.community.pageSize) {
+      console.log(
+        `[社区] 一页 ${pageSize} 张（${communityColumnsNow() || '?'} 列 × ${Styles.COMMUNITY_GRID.rows} 行）`
+      );
+    }
+    const nextPage = Math.max(1, Math.trunc(Number(page) || state.community.page || 1));
+    const seq = (communityReqSeq += 1);
     try {
-      const out = await Api.community.list({ sort: sort || state.community.sort, limit: 48 });
-      state.community = { sort: out.sort, items: out.items || [], total: out.total || 0 };
-      state.sharedRecordIds = new Set((out.items || []).map((e) => e.recordId));
+      const out = await Api.community.list({
+        sort: nextSort,
+        limit: pageSize,
+        offset: (nextPage - 1) * pageSize,
+      });
+      if (seq !== communityReqSeq) return; // 已经有更新的请求在跑，这次的结果作废
+      const total = Number(out.total) || 0;
+      const pages = Math.max(1, Math.ceil(total / pageSize));
+      state.community = {
+        sort: out.sort || nextSort,
+        items: out.items || [],
+        total,
+        page: Math.min(nextPage, pages),
+        pageSize,
+      };
+      // 撤下最后一张后可能落到空页上：退回一页再看
+      if (!state.community.items.length && nextPage > 1) {
+        return loadCommunity(nextSort, state.community.page);
+      }
+      // 「已分享」标记要看**全部**条目，不能只看当前这一页
+      state.sharedRecordIds = new Set(out.recordIds || (out.items || []).map((e) => e.recordId));
       renderCommunity();
       renderCommunitySort();
       renderFramesBadges();
-      $('#community-count').textContent = String(state.community.total);
+      $('#community-count').textContent = String(total);
     } catch (err) {
       toast('社区读不了：' + err.message, 'error', 6000);
     }
@@ -1221,11 +1556,32 @@
       group.appendChild(
         segButton(option.label, option.id === state.community.sort, () => {
           state.community.sort = option.id;
-          loadCommunity(option.id);
+          // 换排序回到第一页
+          loadCommunity(option.id, 1);
         }, option.id === 'hot' ? '按点赞数排' : '按分享时间排')
       );
     });
     $('#community-total').textContent = `${state.community.total} 张`;
+  }
+
+  /** 分页条：图多了翻页看，而不是把每张都缩成一小块 */
+  function renderCommunityPager() {
+    const pager = $('#community-pager');
+    if (!pager) return;
+    const { total, page } = state.community;
+    // 每页张数随时可能因为抽屉宽度变化而变，别用可能为 0 的旧值去除
+    const pageSize = state.community.pageSize || communityPageSizeNow();
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    if (total <= pageSize) {
+      pager.hidden = true;
+      pager.innerHTML = '';
+      return;
+    }
+    pager.hidden = false;
+    pager.innerHTML = `
+      <button class="btn btn--quiet btn--small" type="button" data-page="${page - 1}" ${page <= 1 ? 'disabled' : ''}>← 上一页</button>
+      <span class="pager__pages">第 ${page} / ${pages} 页 · 每页 ${pageSize} 张 · 共 ${total} 张</span>
+      <button class="btn btn--quiet btn--small" type="button" data-page="${page + 1}" ${page >= pages ? 'disabled' : ''}>下一页 →</button>`;
   }
 
   function renderCommunity() {
@@ -1256,11 +1612,16 @@
       list.appendChild(card);
     });
     $('#community-empty').hidden = state.community.items.length > 0;
+    renderCommunityPager();
+    // 翻页/换排序之后回到列表顶部，别停在半空
+    list.scrollTop = 0;
   }
 
   function openCommunity() {
     state.lastFocus = document.activeElement;
     $('#community-drawer').hidden = false;
+    // 刚变可见时才算得出真实列数，所以这里重新挂一次观察器再取数据
+    watchCommunityGrid();
     loadCommunity(state.community.sort);
   }
 
@@ -1287,7 +1648,8 @@
     if (!window.confirm('把这张从社区撤下来？（图片本身还在历史里）')) return;
     try {
       await Api.community.unshare(entryId);
-      await loadCommunity(state.community.sort);
+      // 留在当前页（撤掉最后一页最后一张时，loadCommunity 会自动退回一页）
+      await loadCommunity(state.community.sort, state.community.page);
       toast('已撤下', 'ok', 2600);
     } catch (err) {
       toast(err.message || '撤不下来', 'error', 5000);
@@ -1298,11 +1660,16 @@
   function remix(entry) {
     if (!entry || !entry.prompt) return;
     $('#prompt').value = entry.prompt;
+    // 描述被整段换掉了：优化留下的「还原原文」也没意义了
+    clearOptimizeState();
+    state.presetText = '';
+    state.activePresetId = '';
     updatePromptCount();
     if (entry.styleId && state.presets && state.presets.styles.some((s) => s.id === entry.styleId)) {
       state.styleId = entry.styleId;
     }
     syncSelectionUi();
+    renderPresets();
     syncFinalPrompt();
     closeCommunity();
     $('#prompt').scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -1471,6 +1838,15 @@
       else if (kind === 'view-share') viewShared(entry);
     });
 
+    // 分页：翻页时保留当前排序
+    $('#community-pager').addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-page]');
+      if (!btn || btn.disabled) return;
+      const page = Number(btn.dataset.page);
+      if (!Number.isFinite(page) || page < 1) return;
+      loadCommunity(state.community.sort, page);
+    });
+
     // 点相纸 / 历史里的操作按钮（事件委托：相纸会一直加新卡片）
     document.addEventListener('click', (event) => {
       const close = event.target.closest('[data-close]');
@@ -1512,6 +1888,10 @@
     });
 
     bindZoom();
+    bindDrawerResize();
+    restoreDrawerWidths();
+    // 社区列表的宽度一变（拖抽屉 / 开抽屉 / 窗口缩放）就重算每页张数
+    watchCommunityGrid();
 
     document.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') {
@@ -1549,6 +1929,8 @@
       const mod = event.ctrlKey || event.metaKey;
       if (mod && event.key === 'Enter') {
         event.preventDefault();
+        // 有浮层开着（分享框 / 看大图 / 抽屉）时不要偷偷开始出图 —— 那是要花钱的
+        if (anyOverlayOpen()) return;
         if (!$('#generate').disabled) generate();
       }
     });

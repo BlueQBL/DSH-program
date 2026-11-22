@@ -10,6 +10,13 @@ const path = require('node:path');
 
 const MAX_BYTES = 32 * 1024 * 1024;
 
+/*
+ * 只认「真·位图」。**刻意不认 SVG**：
+ * 生成的图都是位图（PNG/JPEG/WebP/GIF/AVIF），而 SVG 是能带 <script> 的 XML ——
+ * 一旦把它按 image/svg+xml 存下来、又从同源（/api/images/xxx.svg）发出去，
+ * 直接打开这个地址就会在应用自己的源里跑脚本，那脚本能调本机的写接口（出图、删图），
+ * 等于把钥匙递出去。所以宁可「认不出 → 报错、不落盘」，也不存它。
+ */
 const SIGNATURES = [
   { mime: 'image/png', ext: '.png', test: (b) => b.length > 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 },
   { mime: 'image/jpeg', ext: '.jpg', test: (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
@@ -20,11 +27,6 @@ const SIGNATURES = [
   },
   { mime: 'image/gif', ext: '.gif', test: (b) => b.length > 6 && b.subarray(0, 3).toString('latin1') === 'GIF' },
   { mime: 'image/avif', ext: '.avif', test: (b) => b.length > 12 && b.subarray(4, 8).toString('latin1') === 'ftyp' },
-  {
-    mime: 'image/svg+xml',
-    ext: '.svg',
-    test: (b) => b.length > 20 && /^\s*(<\?xml|<svg)/i.test(b.subarray(0, 200).toString('utf8')),
-  },
 ];
 
 /** 认图片格式：先看魔术字节，认不出来再看上游声明的 content-type */
@@ -37,7 +39,7 @@ function sniffImage(buffer, contentType) {
   if (declared.includes('png')) return { mime: 'image/png', ext: '.png' };
   if (declared.includes('jpeg') || declared.includes('jpg')) return { mime: 'image/jpeg', ext: '.jpg' };
   if (declared.includes('webp')) return { mime: 'image/webp', ext: '.webp' };
-  if (declared.includes('svg')) return { mime: 'image/svg+xml', ext: '.svg' };
+  // svg / html / xml 一律不认：见上面那段注释
   return null;
 }
 

@@ -292,27 +292,75 @@ h2 {
 
 /* ── 曝光台 ─────────────────────────────────────────────── */
 
+/*
+ * 曝光台是**自己滚动**的一栏：贴住视口、最高到视口底部。
+ * 以前整页跟着滚，相纸一长，找「曝光」按钮就得把右边拉到底 —— 很别扭。
+ * 现在左边自己滚，按钮还固定在这一栏的底部（.expose-dock），永远够得着。
+ */
 .console {
   position: sticky;
   top: 96px;
-  background: var(--card);
+  max-height: calc(100vh - 120px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  /* 有/没有滚动条时内容宽度不跳 */
+  scrollbar-gutter: stable;
+  /*
+   * 顶上那道渐变从伪元素换成背景层：伪元素在滚动容器里会跟着内容滚走，
+   * 而 background 默认锚在元素自己的 border box 上，不随内容动。
+   */
+  background-image: linear-gradient(90deg, var(--p700), var(--p500) 55%, var(--b300));
+  background-size: 100% 3px;
+  background-position: top left;
+  background-repeat: no-repeat;
+  background-color: var(--card);
   border: 1px solid var(--rule);
   border-radius: var(--radius);
   box-shadow: var(--shadow-card);
   padding: 22px 22px 20px;
 }
 
-.console::before {
-  content: "";
-  position: absolute;
-  inset: -1px -1px auto;
-  height: 3px;
-  background: linear-gradient(90deg, var(--p700), var(--p500) 55%, var(--b300));
-  border-radius: var(--radius) var(--radius) 0 0;
-}
-
 .console__head {
   margin-bottom: 20px;
+}
+
+/*
+ * 「自己滚」的三块区域（曝光台 / 历史列表 / 社区列表）统一给一条细的蓝晒滚动条：
+ * 默认的粗灰滚动条在这种浅底上很突兀，也看不太出「这里能滚」。
+ */
+.console,
+.drawer__list,
+.cards {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(42, 111, 151, 0.5) transparent;
+}
+
+.console::-webkit-scrollbar,
+.drawer__list::-webkit-scrollbar,
+.cards::-webkit-scrollbar {
+  width: 10px;
+}
+
+.console::-webkit-scrollbar-track,
+.drawer__list::-webkit-scrollbar-track,
+.cards::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.console::-webkit-scrollbar-thumb,
+.drawer__list::-webkit-scrollbar-thumb,
+.cards::-webkit-scrollbar-thumb {
+  background: rgba(42, 111, 151, 0.38);
+  background-clip: content-box;
+  border: 2px solid transparent;
+  border-radius: 999px;
+}
+
+.console::-webkit-scrollbar-thumb:hover,
+.drawer__list::-webkit-scrollbar-thumb:hover,
+.cards::-webkit-scrollbar-thumb:hover {
+  background: rgba(42, 111, 151, 0.62);
+  background-clip: content-box;
 }
 
 .console__title {
@@ -596,17 +644,33 @@ h2 {
   opacity: 0.68;
 }
 
+/*
+ * 曝光按钮那一块贴在曝光台底部：左边内容再长，按钮也不会被挤到看不见的地方。
+ * 只占内容宽（.console 的左右内边距本来就不会漏出滚动内容），背景不透明，
+ * 内容从它下面滚过去时被盖住。
+ */
+.expose-dock {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  margin: 4px 0 0;
+  padding: 10px 0 12px;
+  background: var(--card);
+  border-top: 1px solid var(--rule-soft);
+  box-shadow: 0 -16px 18px -18px rgba(6, 24, 42, 0.55);
+}
+
 .expose {
   display: flex;
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
-  margin: 4px 0 4px;
+  margin: 0;
 }
 
 /* 曝光按钮下面那句「一次一张」：是说明，不是警告，所以压得很轻 */
 .expose__note {
-  margin: 0 0 16px;
+  margin: 6px 0 0;
   font-size: 12px;
 }
 
@@ -873,14 +937,29 @@ h2 {
   color: var(--ink-3);
 }
 
-/* ── 历史抽屉 ───────────────────────────────────────────── */
+/* ── 历史抽屉 / 社区抽屉 ─────────────────────────────────── */
 
+/*
+ * 宽度是可调的：`--drawer-w` 由左侧把手拖动改（app.js 写行内样式，并记在
+ * localStorage 里，下次打开还是这个宽度）。不给死宽度是因为「历史」要窄、
+ * 「展墙」要宽，而这个偏好只有用户自己知道。
+ */
 .drawer {
+  --drawer-w: min(440px, 92vw);
   position: fixed;
   inset: 0;
   z-index: 60;
   display: grid;
-  grid-template-columns: 1fr min(440px, 92vw);
+  grid-template-columns: minmax(0, 1fr) var(--drawer-w);
+  /* 行高必须钉死成 100%：不钉的话行高是 auto，内容一长就把抽屉撑过一屏，
+     于是滚的是整页（连标题一起滚走）而不是列表自身。 */
+  grid-template-rows: 100%;
+  overflow: hidden;
+}
+
+/* 社区是展墙，默认给宽一点 */
+.drawer--wide {
+  --drawer-w: min(560px, 92vw);
 }
 
 .drawer[hidden] {
@@ -893,13 +972,61 @@ h2 {
 }
 
 .drawer__panel {
+  position: relative;
   display: flex;
   flex-direction: column;
+  min-height: 0;
+  /* 面板自己不留溢出：这样「只有列表滚」才成立 */
+  overflow: hidden;
   background: var(--card);
   border-left: 1px solid var(--rule);
   box-shadow: -30px 0 60px -40px rgba(6, 24, 42, 0.8);
   animation: slide-in 0.24s ease-out both;
-  min-height: 0;
+}
+
+/* 拖宽度用的把手：贴在面板左沿，一条细线，悬停/拖动时才亮起来 */
+.drawer__grip {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 14px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.drawer__grip::before {
+  content: '';
+  width: 3px;
+  height: 44px;
+  border-radius: 999px;
+  /* 平时几乎看不见（不然像多了一道边），悬停 / 拖动时才亮起来 */
+  background: var(--rule-soft);
+  transition: background 0.15s ease;
+}
+
+.drawer__grip:hover::before,
+.drawer__grip:focus-visible::before,
+.drawer__grip--active::before {
+  background: var(--p500);
+}
+
+.drawer__grip:focus-visible {
+  outline: 2px solid var(--p600);
+  outline-offset: -4px;
+}
+
+/* 拖动时整页保持「可拖」的光标，别让鼠标滑到别处就变回箭头 */
+body.drawer-resizing {
+  cursor: col-resize;
+  user-select: none;
 }
 
 .drawer__head {
@@ -909,6 +1036,16 @@ h2 {
   gap: 12px;
   padding: 20px 20px 12px;
   border-bottom: 1px solid var(--rule-soft);
+}
+
+/* 标题那半边可以被压，按钮那半边不行 —— 否则「关闭」会被挤成一字一行 */
+.drawer__head > div {
+  min-width: 0;
+}
+
+.drawer__head .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .drawer__title {
@@ -1305,7 +1442,8 @@ h2 {
   color: #cfe6ef;
 }
 
-/* 社区抽屉宽一点：它是展墙，不是清单 */
+/* 「展墙宽一点」现在靠抽屉上的 .drawer--wide 改 --drawer-w（见文件开头那段），
+   这里只需要保证窄窗口下宽度别溢出去 */
 .drawer__panel--wide {
   max-width: 100%;
 }
@@ -1313,6 +1451,16 @@ h2 {
 .drawer__hint {
   margin-top: 4px;
   max-width: 380px;
+}
+
+/* 抽屉里那行「数字和看到的张数不一样」的说明 */
+.drawer__note {
+  padding: 0 20px 10px;
+  font-size: 0.74rem;
+}
+
+.drawer__note[hidden] {
+  display: none;
 }
 
 .drawer__tools .segmented {
@@ -1343,9 +1491,41 @@ h2 {
   min-height: 0;
   padding: 0 20px 26px;
   display: grid;
+  /*
+   * 卡片最窄 196px、间距 16px —— 这两个数字和 lib/styles.js 的 COMMUNITY_GRID 是同一套，
+   * 界面靠它算「这个宽度下能排几列、一页放几张」（test/ui.test.js 会对着这里校验）。
+   */
   grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
-  gap: 16px;
+  /*
+   * 行高按内容走（默认 auto）+ 不拉伸（align-content: start）：
+   * 一屏装不下时是**滚动**，而不是把每张卡压扁。
+   * 再狠的保底是分页：一页只放「能排的列数 × 2 行」张，图多也不会挤成一团。
+   */
   align-content: start;
+  gap: 16px;
+}
+
+/* 社区分页：图多了不缩图，翻页看 */
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 10px 20px 16px;
+  border-top: 1px solid var(--rule-soft);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--ink-3);
+}
+
+.pager[hidden] {
+  display: none;
+}
+
+.pager__pages {
+  min-width: 168px;
+  text-align: center;
+  letter-spacing: 0.04em;
 }
 
 .card {
@@ -1361,6 +1541,8 @@ h2 {
 .card__image {
   display: block;
   width: 100%;
+  /* 抽稀到一列很宽时，别让一张图顶掉一整屏 */
+  max-height: 260px;
   padding: 0;
   border: 0;
   background: var(--p900);
@@ -1622,8 +1804,18 @@ h2 {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  /* 窄屏是一整页往下走：不自己滚，也不贴底 */
   .console {
     position: static;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .expose-dock {
+    position: static;
+    margin: 4px 0 0;
+    padding: 10px 0 0;
+    box-shadow: none;
   }
 
   .masthead {
@@ -1664,7 +1856,12 @@ h2 {
   }
 
   .drawer {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* 窄屏是一整屏的抽屉：拖宽度没意义，把手收掉 */
+  .drawer__grip {
+    display: none;
   }
 
   .drawer__scrim {

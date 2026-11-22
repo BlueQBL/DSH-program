@@ -111,6 +111,7 @@
         const o = opts || {};
         const q = new URLSearchParams({ sort: o.sort || 'new', viewer: viewerId() });
         if (o.limit) q.set('limit', String(o.limit));
+        if (o.offset) q.set('offset', String(o.offset));
         return request('/api/community?' + q.toString());
       },
       share: (payload) => postJson('/api/community', payload),

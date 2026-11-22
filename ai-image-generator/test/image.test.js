@@ -66,7 +66,9 @@ const SVG = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="8" heigh
     eq(Images.sniffImage(JPEG).ext, '.jpg', 'JPEG 用 .jpg');
     eq(Images.sniffImage(WEBP).mime, 'image/webp', 'WebP');
     eq(Images.sniffImage(GIF).mime, 'image/gif', 'GIF');
-    eq(Images.sniffImage(SVG).mime, 'image/svg+xml', 'SVG');
+    // SVG 是能带脚本的 XML，同源发出去就能在应用自己的源里跑脚本 → 刻意不认
+    eq(Images.sniffImage(SVG), null, 'SVG 不认（同源能执行脚本，等于给了本机 API 一把钥匙）');
+    eq(Images.sniffImage(Buffer.from('<?xml version="1.0"?><svg/>')), null, 'XML 头的 SVG 也不认');
     eq(Images.sniffImage(Buffer.from('<html>oops</html>')), null, 'HTML 页面认不出（图床挂了就是这个样）');
     eq(Images.sniffImage(Buffer.alloc(0)), null, '空 buffer 认不出');
   });
@@ -76,12 +78,14 @@ const SVG = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="8" heigh
     eq(Images.sniffImage(unknown, 'image/png').mime, 'image/png', '声明 png 就用 png');
     eq(Images.sniffImage(unknown, 'image/jpeg').ext, '.jpg', '声明 jpeg 就用 .jpg');
     eq(Images.sniffImage(unknown, 'text/html'), null, '声明 html 照样不认（宁可报错也不存裂图）');
+    eq(Images.sniffImage(unknown, 'image/svg+xml'), null, '声明 svg 也不认（不落盘就不可能是同源脚本）');
   });
 
-  await group('toStoredImage：认得出才存，认不出就报错', () => {
+  await group('toStoredImage：认得出才存，认不出就报错（SVG/HTML 都存不了）', () => {
     eq(Images.toStoredImage(PNG).ext, '.png', 'PNG 能存');
     eq(Images.toStoredImage(JPEG, { contentType: 'image/jpeg' }).mime, 'image/jpeg', 'JPEG 能存');
     throws(() => Images.toStoredImage(Buffer.from('<html>image expired</html>')), 'HTML 存不了');
+    throws(() => Images.toStoredImage(SVG, { contentType: 'image/svg+xml' }), 'SVG 存不了（带脚本的 XML）');
     has(
       (() => {
         try {

@@ -270,5 +270,137 @@ function idsUsedInApp() {
     );
   });
 
+  await group('两个抽屉都能拖宽、各自滚动、标题栏不挤按钮', () => {
+    // 1. 把手：两个抽屉各一个，够 tab 到（键盘也能调）
+    eq((html.match(/data-grip="/g) || []).length, 2, '历史和社区各有一个拖宽把手');
+    has(html, 'data-grip="history"', '历史抽屉有把手');
+    has(html, 'data-grip="community"', '社区抽屉有把手');
+    ok(/data-grip="history"[\s\S]{0,240}tabindex="0"/.test(html), '把手可以 Tab 到（键盘能调）');
+
+    // 2. 滚动：社区列表也要拿到「自己滚」的类，否则滚的是整页
+    ok(
+      /id="community-list" class="[^"]*\bcards\b[^"]*\bdrawer__list\b|id="community-list" class="[^"]*\bdrawer__list\b[^"]*\bcards\b/.test(html),
+      '社区列表同时带 cards 和 drawer__list（列表自己滚，标题不动）'
+    );
+    has(css, 'grid-template-rows: 100%', '抽屉行高钉死一屏：内容再长也不会把标题顶走');
+    has(css, 'overflow: hidden', '面板自己不留溢出');
+
+    // 3. 宽度可调：变量 + 默认值 + 社区更宽 + 窄屏收掉把手
+    has(css, '--drawer-w:', '宽度是一个变量');
+    has(css, '.drawer--wide', '社区用一个更宽的默认值');
+    has(css, '.drawer__grip', '把手有样式');
+    has(css, 'col-resize', '把手是「可拖宽」的光标');
+    ok(/@media \(max-width: 720px\)[\s\S]*\.drawer__grip\s*\{[\s\S]*display: none/.test(css), '窄屏收掉把手（一整屏时拖宽度没意义）');
+
+    // 4. 「关闭」不再被挤成竖排
+    ok(/\.drawer__head \.btn\s*\{[^}]*white-space:\s*nowrap/.test(css), '标题栏里的按钮不换行');
+    ok(/\.drawer__head > div\s*\{[^}]*min-width:\s*0/.test(css), '让标题那半边先让位，而不是挤按钮');
+
+    // 5. 前端真的接上了：拖、存、恢复、双击回默认
+    has(appJs, 'function bindDrawerResize(', '有拖宽的绑定');
+    has(appJs, 'function restoreDrawerWidths(', '打开页面时恢复上次的宽度');
+    has(appJs, 'lan-shai:drawer-w:', '宽度记在本地（键名带前缀，不跟别的设置打架）');
+    has(appJs, "grip.addEventListener('dblclick'", '双击恢复默认');
+    has(appJs, 'ArrowLeft', '键盘也能调宽度');
+    has(appJs, '--drawer-w', '宽度通过 CSS 变量落到样式上');
+  });
+
+  await group('曝光台自己滚、配方描述是替换、删配方回初始、社区分页', () => {
+    // 1. 曝光台独立滚动 + 曝光按钮常驻底部
+    eq(idsInHtml().has('generate'), true, '曝光按钮还在');
+    has(html, 'class="expose-dock"', '曝光按钮那一块有专用容器');
+    ok(/\.expose-dock\s*\{[^}]*position:\s*sticky[^}]*bottom:\s*0/.test(css), '按钮块贴在曝光台底部（永远够得着）');
+    const consoleBlock = (css.match(/\.console \{[\s\S]*?\n\}/) || [''])[0];
+    has(consoleBlock, 'overflow-y: auto', '曝光台自己滚');
+    has(consoleBlock, 'max-height', '高度封在视口内');
+    not(consoleBlock.includes('::before'), '顶部那道渐变换成了背景层，不随内容滚走');
+
+    // 2. 配方描述：替换而不是追加
+    has(appJs, 'function applyPreset(', '套用配方的入口在');
+    ok(/box\.value = nextText/.test(appJs), '配方自带描述时是「换掉」，不是往后接');
+    not(/box\.value = `\$\{current\}/.test(appJs), '不再把新配方拼在旧描述后面');
+    has(appJs, 'state.presetText', '记得住「这段字是配方填的」还是用户自己写的');
+    has(appJs, "extra: $('#prompt').value.trim()", '存配方时把画面描述也一起存下来');
+    has(appJs, 'function resetConsoleToInitial(', '有一键还原初始状态的函数');
+    ok(/resetConsoleToInitial\(\);/.test(appJs), '删掉正在用的配方时会调它');
+    has(appJs, "state.activePresetId = ''", '还原时清掉选中态');
+    has(appJs, 'updatePromptCount();', '描述清空后字数也跟着回 0');
+
+    // 3. 社区分页
+    has(html, 'id="community-pager"', '社区抽屉里有分页条');
+    has(appJs, 'function renderCommunityPager(', '分页条会渲染');
+    has(appJs, "state.community.sort, page", '翻页保留当前排序');
+    has(appJs, 'offset:', '取数据时带上 offset');
+    has(apiJs, "q.set('offset'", '取数层把 offset 传下去');
+    has(appJs, 'out.recordIds', '「已分享」小标认全量 id，不只看当前页');
+    has(css, '.pager', '分页条有样式');
+    // 注意：文件里有两处出现 `.cards`（滚动条那一组选择器也带它），
+    // 所以按「含 grid-template-columns 的那一块」找真正的栅格规则
+    const cardsBlock =
+      (css.match(/\.cards \{[\s\S]*?\n\}/g) || []).find((block) => block.includes('grid-template-columns')) || '';
+    ok(cardsBlock.length > 0, '找得到 .cards 的栅格规则');
+    has(cardsBlock, 'align-content: start', '卡片行高按内容走、不拉伸（装不下就滚，不压图）');
+    has(cardsBlock, 'overflow-y: auto', '列表自己能滚');
+    ok(/\.card__image \{[\s\S]*?max-height/.test(css), '单列很宽时一张图也不会顶掉整屏');
+
+    /*
+     * 一页几张：**不许写死**。抽屉能拖宽拖窄，页大小要按实际宽度算出来
+     * （列数 × 两行），默认宽度下正好 4 张。
+     */
+    not(/pageSize:\s*\d/.test(appJs), 'app.js 里没有写死的每页张数');
+    not(/pageSize \|\|\s*\d/.test(appJs), '也没有「兜底数字」这第二份来源');
+    has(appJs, 'function communityPageSizeNow(', '每页张数由当前宽度算出来');
+    has(appJs, 'Styles.communityPageSizeForColumns(', '算法在共用的 styles.js 里');
+    has(appJs, 'gridTemplateColumns', '直接读「浏览器实际排了几列」');
+    has(appJs, 'ResizeObserver', '盯着列表尺寸变化（拖动 / 打开 / 窗口缩放都不会漏）');
+    has(appJs, 'function watchCommunityGrid(', '观察器只在一处挂');
+    ok(
+      (appJs.match(/watchCommunityGrid\(\)/g) || []).length >= 2,
+      '启动时挂一次，打开抽屉时再挂一次（刚可见时才量得准）'
+    );
+    has(appJs, 'function syncCommunityPageSize(', '尺寸变了会重算（变了才重取）');
+    has(appJs, '每页 ${pageSize} 张', '分页条上直接写出「每页几张」，一眼能看出有没有跟着宽度变');
+    has(read('lib/styles.js'), 'function communityPageSize(', 'styles.js 里有个纯函数');
+    has(read('lib/styles.js'), 'COMMUNITY_GRID', '栅格参数也是常量');
+
+    /*
+     * 界面按 196 / 16 算列数，CSS 也按同一套排 —— 这两处一旦不一致，
+     * 「一页几张」就和实际排出来的列数对不上（会留半排空位）。对着 CSS 校一遍。
+     */
+    const grid = require('../lib/styles.js').COMMUNITY_GRID;
+    has(css, `minmax(${grid.minCard}px, 1fr)`, `CSS 的卡片最小宽度是 ${grid.minCard}px`);
+    has(css, `gap: ${grid.gap}px`, `CSS 的卡片间距是 ${grid.gap}px`);
+  });
+
+  await group('复查补的三处：历史截断要说清楚、快捷键不误触发、优化残留要清', () => {
+    // 1. 历史「说得数字」和「画的张数」不一致时，要在抽屉里讲明白
+    has(html, 'id="history-note"', '历史抽屉里有说明位');
+    has(appJs, 'const HISTORY_LIMIT', '一次取多少条是个常量');
+    has(appJs, 'Api.history.list({ limit: HISTORY_LIMIT })', '出图相纸按这个常量取');
+    not(/Api\.history\.list\(\{ limit: \d+ \}\)/.test(appJs), '不再写死取多少条');
+    has(appJs, 'function syncHistoryNote(', '说明文案统一在一处算');
+    // 这个数不能超过服务端 list 的上限（lib/store.js），否则永远取不满
+    const limitConst = Number((/const HISTORY_LIMIT = (\d+)/.exec(appJs) || [])[1]);
+    const storeCss = read('lib/store.js');
+    const serverMax = Number((/clampInt\(q\.limit, 1, (\d+),/.exec(storeCss) || [])[1]);
+    ok(limitConst > 0 && limitConst <= serverMax, `HISTORY_LIMIT=${limitConst} ≤ 服务端上限 ${serverMax}`);
+
+    // 2. 浮层开着时 Ctrl+Enter 不能开始（要花钱的）出图
+    has(appJs, 'function anyOverlayOpen(', '有一个「有没有浮层开着」的判断');
+    ok(
+      /if \(anyOverlayOpen\(\)\) return;/.test(appJs),
+      'Ctrl+Enter 生成前先看有没有浮层'
+    );
+    has(appJs, '#share-dialog', '浮层里包含分享框');
+
+    // 3. 「优化提示词」的还原按钮，在描述被整段换掉时要收起来
+    has(appJs, 'function clearOptimizeState(', '有清优化状态的函数');
+    eq(
+      (appJs.match(/clearOptimizeState\(\);/g) || []).length >= 3,
+      true,
+      '套配方 / 还原初始 / 拿来改 都会清'
+    );
+  });
+
   report('ui');
 })();

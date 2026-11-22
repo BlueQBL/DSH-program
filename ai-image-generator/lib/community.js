@@ -118,6 +118,7 @@ function createCommunityStore(options) {
       const q = query || {};
       const sort = q.sort === 'hot' ? 'hot' : 'new';
       const limit = Math.min(60, Math.max(1, Math.trunc(Number(q.limit) || 24)));
+      const offset = Math.max(0, Math.trunc(Number(q.offset) || 0));
       const all = data.entries.slice();
       all.sort((a, b) =>
         sort === 'hot' ? b.likes - a.likes || b.sharedAt - a.sharedAt : b.sharedAt - a.sharedAt
@@ -125,7 +126,11 @@ function createCommunityStore(options) {
       return {
         total: all.length,
         sort,
-        items: all.slice(0, limit).map((e) => publicView(e, q.viewerId)),
+        limit,
+        offset,
+        // 界面上的「已分享」小标要认全量，不能只看当前这一页
+        recordIds: all.map((e) => e.recordId),
+        items: all.slice(offset, offset + limit).map((e) => publicView(e, q.viewerId)),
       };
     },
 

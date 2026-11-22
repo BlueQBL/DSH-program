@@ -181,6 +181,9 @@ async function post(base, route, body, headers) {
         const res = await fetch(base + `/api/images/${record.file}`);
         eq(res.status, 200, '图片地址能取');
         eq(res.headers.get('content-type'), 'image/png', 'content-type 对');
+        // 图片是同源发出去的：加这两条，万一混进能被当文档解析的东西也跑不了脚本
+        eq(res.headers.get('x-content-type-options'), 'nosniff', '带 nosniff');
+        has(res.headers.get('content-security-policy') || '', 'sandbox', '带 CSP sandbox');
         const bytes = Buffer.from(await res.arrayBuffer());
         eq(bytes.subarray(0, 4).equals(PNG_SIG), true, '取回来的是 PNG');
 
@@ -472,6 +475,14 @@ async function post(base, route, body, headers) {
 
         const hot = await (await fetch(base + '/api/community?sort=hot')).json();
         eq(hot.sort, 'hot', '排序方式回显');
+
+        // 分页：limit / offset 走通了，recordIds 给全量（界面的「已分享」小标靠它）
+        const page = await (await fetch(base + '/api/community?limit=1&offset=0')).json();
+        eq(page.items.length, 1, 'limit=1 只回一条');
+        eq(page.total, 1, '总数照给');
+        eq(page.recordIds, [record.id], 'recordIds 是全量');
+        const beyond = await (await fetch(base + '/api/community?limit=1&offset=5')).json();
+        eq(beyond.items.length, 0, '越界页是空的');
 
         const img = await fetch(base + `/api/images/${list.items[0].file}`);
         eq(img.status, 200, '社区里的图能直接看');

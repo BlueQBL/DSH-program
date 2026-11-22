@@ -51,6 +51,19 @@ async function withStore(fn) {
     eq(Presets.normalizePreset({ name: 'x'.repeat(40) }).name.length, Presets.LIMITS.nameMax, '名字有长度上限');
   });
 
+  await group('描述也是配方的一部分：能存长一点的提示词', () => {
+    // 以前 extra 只当「附加词」，上限 300；现在它是套用时直接替换描述的那段话，
+    // 所以上限跟描述框一致（2000），不然长一点的描述存进配方就被悄悄截短了
+    eq(Presets.LIMITS.extraMax, 2000, '和描述框同一个上限');
+    const long = '雨后的老城区，一个人撑着红伞走过积水，路灯刚亮，'.repeat(15);
+    ok(long.length > 300 && long.length < 2000, `这段有 ${long.length} 字，介于旧上限和新上限之间`);
+    const kept = Presets.normalizePreset({ name: '长描述', extra: long });
+    eq(kept.extra.length, long.length, '整段都留下了，没被截成 300');
+
+    const tooLong = Presets.normalizePreset({ name: '超长', extra: 'x'.repeat(2600) });
+    eq(tooLong.extra.length, Presets.LIMITS.extraMax, '超过 2000 才截断');
+  });
+
   await group('没有名字的预设存不了', () => {
     const out = Presets.validatePreset({ styleId: 'photo' });
     eq(out.ok, false, '拒绝');

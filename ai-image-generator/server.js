@@ -1037,6 +1037,7 @@ async function handleCommunity(req, res, url, method) {
     const out = community.list({
       sort: url.searchParams.get('sort') || 'new',
       limit: Number(url.searchParams.get('limit')) || 24,
+      offset: Number(url.searchParams.get('offset')) || 0,
       viewerId,
     });
     return json(res, 200, Object.assign({ ok: true }, out));
@@ -1123,6 +1124,10 @@ async function handleImageFile(req, res, url) {
     'content-type': MIME[ext] || 'application/octet-stream',
     'content-length': buffer.length,
     'cache-control': 'private, max-age=31536000, immutable',
+    // 这两条是兜底：就算哪天混进了能被浏览器当文档解析的东西（SVG/HTML），
+    // 也不许它在应用自己的源里执行脚本、拿同源写接口当跳板
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': "default-src 'none'; sandbox",
   };
   if (download) {
     headers['content-disposition'] = `attachment; filename="${path.basename(file)}"`;

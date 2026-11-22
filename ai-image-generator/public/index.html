@@ -54,7 +54,7 @@
           <p class="console__hint">写你想要的画面，选好画幅和风格，然后按下曝光。</p>
         </header>
 
-        <!-- 印相配方：风格 + 画幅 + 清晰度 + 画质 + 一段附加词，一键套用 -->
+        <!-- 印相配方：风格 + 画幅 + 清晰度 + 画质 + 描述，一键套用 -->
         <div class="field">
           <div class="field__head">
             <span class="field__label">印相配方</span>
@@ -63,7 +63,7 @@
                 id="save-preset"
                 class="btn btn--link btn--tiny"
                 type="button"
-                title="把当前的风格 / 画幅 / 清晰度 / 画质存成一个预设"
+                title="把当前的风格 / 画幅 / 清晰度 / 画质 / 画面描述存成一套配方；套用时描述会被换成这套配方的"
               >
                 存下当前设置
               </button>
@@ -136,14 +136,16 @@
           <p id="quality-note" class="note"></p>
         </fieldset>
 
-        <div class="expose">
-          <button id="generate" class="btn btn--primary" type="button">
-            <span class="btn__label">曝光</span>
-            <span class="mono btn__key">Ctrl ↵</span>
-          </button>
-          <span id="generate-hint" class="note mono"></span>
+        <div class="expose-dock">
+          <div class="expose">
+            <button id="generate" class="btn btn--primary" type="button">
+              <span class="btn__label">曝光</span>
+              <span class="mono btn__key">Ctrl ↵</span>
+            </button>
+            <span id="generate-hint" class="note mono"></span>
+          </div>
+          <p class="note expose__note">一次出一张。想多要几个方案就再按一次 —— 每次都是独立的一张、独立计费。</p>
         </div>
-        <p class="note expose__note">一次出一张。想多要几个方案就再按一次 —— 每次都是独立的一张、独立计费。</p>
 
         <details class="final">
           <summary class="final__summary">最终发给模型的那段提示词</summary>
@@ -179,6 +181,15 @@
     <div id="history-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="history-title" hidden>
       <div class="drawer__scrim" data-close="drawer"></div>
       <div class="drawer__panel">
+        <div
+          class="drawer__grip"
+          data-grip="history"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖动调整抽屉宽度（双击恢复默认）"
+          title="拖动调整宽度 · 双击恢复默认 · ←/→ 微调"
+          tabindex="0"
+        ></div>
         <header class="drawer__head">
           <div>
             <p class="eyebrow mono">ARCHIVE / 03</p>
@@ -191,6 +202,7 @@
           <button id="history-import" class="btn btn--link btn--small" type="button" title="把上游控制台里那张图的链接贴进来，收回历史">从链接导入</button>
           <button id="history-clear" class="btn btn--link btn--small" type="button">清空</button>
         </div>
+        <p id="history-note" class="note drawer__note" hidden></p>
         <div id="import-row" class="drawer__import" hidden>
           <input
             id="import-url"
@@ -207,9 +219,25 @@
     </div>
 
     <!-- ── 社区抽屉 ───────────────────────────────────────── -->
-    <div id="community-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="community-title" hidden>
+    <div
+      id="community-drawer"
+      class="drawer drawer--wide"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="community-title"
+      hidden
+    >
       <div class="drawer__scrim" data-close="community"></div>
-      <div class="drawer__panel drawer__panel--wide">
+      <div class="drawer__panel">
+        <div
+          class="drawer__grip"
+          data-grip="community"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖动调整抽屉宽度（双击恢复默认）"
+          title="拖动调整宽度 · 双击恢复默认 · ←/→ 微调"
+          tabindex="0"
+        ></div>
         <header class="drawer__head">
           <div>
             <p class="eyebrow mono">GALLERY / 04</p>
@@ -222,8 +250,9 @@
           <div id="community-sort" class="segmented" role="group" aria-label="排序"></div>
           <span id="community-total" class="note mono"></span>
         </div>
-        <div id="community-list" class="cards"></div>
+        <div id="community-list" class="cards drawer__list"></div>
         <p id="community-empty" class="drawer__empty" hidden>还没有人分享。出图之后点相纸上的「分享」就挂上来了。</p>
+        <div id="community-pager" class="pager" hidden></div>
       </div>
     </div>
 
