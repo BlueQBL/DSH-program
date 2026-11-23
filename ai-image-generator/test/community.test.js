@@ -144,11 +144,48 @@ async function withStore(fn) {
     await group('撤下：按条目 / 按图片 / 全清', async () => {
       eq(store.removeByRecord('img_newest'), 1, '按图片撤下返回条数');
       const entry = store.list({}).items[0];
-      eq(store.remove(entry.id), true, '按条目撤下成功');
-      eq(store.remove(entry.id), false, '再撤返回 false');
+      eq(store.remove(entry.id).ok, true, '按条目撤下成功');
+      const again = store.remove(entry.id);
+      eq(again.ok, false, '再撤失败');
+      eq(again.code, 'not_found', '并说清是「不在了」');
       const left = store.count();
       eq(store.clear(), left, '全清返回条数');
       eq(store.count(), 0, '清干净了');
+    });
+
+    await group('归属：只能改 / 撤自己挂的，别人的动不了', async () => {
+      await store.clear();
+      const mine = store.add({ recordId: 'img_mine', file: 'img_mine.png', owner: 'u_a', author: 'A' });
+      eq(mine.ok, true, 'A 挂上去');
+      const others = store.add({ recordId: 'img_other', file: 'img_other.png', owner: 'u_b', author: 'B' });
+      eq(others.ok, true, 'B 挂上去');
+
+      // 列表：所有人看得到全部（这就是社区），但 mine 只对自己那条为真
+      const asA = store.list({ owner: 'u_a' });
+      eq(asA.items.length, 2, '展墙是所有人一起看的');
+      eq(asA.items.find((e) => e.recordId === 'img_mine').mine, true, '自己的那条 mine=true');
+      eq(asA.items.find((e) => e.recordId === 'img_other').mine, false, '别人的 mine=false');
+
+      // 改：拿别人的 recordId 改署名 → 拒
+      const hijack = store.add({ recordId: 'img_other', file: 'img_other.png', owner: 'u_a', author: '冒充' });
+      eq(hijack.ok, false, '改别人挂的那条要被拒');
+      eq(hijack.code, 'not_owner', '原因说清是「不是你挂的」');
+      eq(store.get(others.entry.id).author, 'B', 'B 的署名没被改掉');
+
+      // 撤：撤别人的 → 拒；撤自己的 → 行
+      const dropOther = store.remove(others.entry.id, 'u_a');
+      eq(dropOther.ok, false, '撤别人的要被拒');
+      eq(dropOther.code, 'not_owner', '原因说清');
+      eq(store.count(), 2, '一条都没少');
+
+      eq(store.remove(mine.entry.id, 'u_a').ok, true, '撤自己的可以');
+      eq(store.count(), 1, '少了一条');
+
+      // 清空：只清自己的
+      await store.add({ recordId: 'img_a2', file: 'img_a2.png', owner: 'u_a' });
+      eq(store.clear('u_a'), 1, 'A 清掉自己那 1 条');
+      eq(store.count(), 1, 'B 的那条还在');
+      eq(store.list({}).items[0].recordId, 'img_other', '剩下的就是 B 的');
     });
   });
 

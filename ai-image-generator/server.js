@@ -28,6 +28,8 @@ const Offline = require('./lib/offline.js');
 const Store = require('./lib/store.js');
 const Presets = require('./lib/presets.js');
 const Community = require('./lib/community.js');
+const AuthRules = require('./lib/auth-rules.js');
+const Users = require('./lib/users.js');
 
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -38,6 +40,19 @@ const DATA_DIR = process.env.AIG_DATA_DIR || path.join(ROOT, 'data');
 const BODY_LIMIT = 256 * 1024;
 // 改图要把原图传回来（浏览器读成 data URL 再发过来），所以这一个接口单独放宽
 const EDIT_BODY_LIMIT = 32 * 1024 * 1024;
+
+/** 账号：用户文件、令牌签名密钥、要不要允许注册 */
+const USERS_FILE = path.join(DATA_DIR, 'users.json');
+const SECRET_FILE = process.env.AIG_AUTH_SECRET_FILE || path.join(DATA_DIR, 'auth-secret');
+/** 默认允许注册（本机自用）；设成 0 就只有已存在的账号能登录 */
+const REGISTER_OPEN = String(process.env.AIG_ALLOW_REGISTER || '1') !== '0';
+
+const users = Users.createUserStore({ file: USERS_FILE });
+const loginLimiter = Users.createRateLimiter({ max: 8, windowMs: 10 * 60 * 1000 });
+let authSecret = '';
+/** 账号文件读坏了的说明：一旦非空，登录/注册一律 503，但出图照常（不能因为账号坏了就不让人画图） */
+let authBroken = null;
+const AUTH_BROKEN = '账号文件读不了，登录和注册暂时停用（出图、历史不受影响）。修好 data/users.json 再重启';
 
 const config = Upstream.readConfig();
 const store = Store.createStore({
@@ -138,6 +153,101 @@ function sameOrigin(req) {
     return new URL(origin).host === host;
   } catch {
     return false;
+  }
+}
+
+/* ── 账号：谁在用、我的东西归谁 ─────────────────────────── */
+
+/**
+ * 当前登录的是谁。
+ * 四道：有 Cookie、签名对且没过期、这个 id 还在、令牌版本和账号当前版本一致
+ *（最后一条是「改密码之后别处立刻失效」的实现）。
+ */
+function currentUser(req) {
+  if (!authSecret || authBroken) return null;
+  const token = Users.readCookie(req.headers.cookie, Users.TOKEN_COOKIE);
+  if (!token) return null;
+  const payload = Users.verifyToken(token, authSecret);
+  if (!payload) return null;
+  const user = users.byId(payload.uid);
+  if (!user) return null;
+  if ((Number(user.tokenVersion) || 1) !== (Number(payload.tv) || 1)) return null;
+  return user;
+}
+
+/** 这次请求的主人：登录了是账号 id，没登录是 'local'（本地模式） */
+function ownerOf(req) {
+  const user = currentUser(req);
+  return user ? user.id : AuthRules.LOCAL_OWNER;
+}
+
+/**
+ * 这次请求「按谁的东西取」—— 接口里一律用它，别自己拼 owner。
+ * 那一层 scope 只认这一桶，所以「看到 / 删掉别人的图」不是靠记得传参，而是根本拿不到。
+ */
+function scopeOf(req) {
+  return store.scope(ownerOf(req));
+}
+
+/** 点赞按谁算：登录了按账号，没登录按浏览器那个随机 id（老办法） */
+function viewerKeyOf(req, url) {
+  const user = currentUser(req);
+  if (user) return `u:${user.id}`;
+  const guest = String(req.headers['x-viewer-id'] || (url && url.searchParams.get('viewer')) || '').slice(0, 40);
+  return guest ? `g:${guest}` : '';
+}
+
+function isSecure(req) {
+  return String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+}
+
+/** 下发登录态。remember = 「记住我」（不带这个就是浏览器会话 Cookie，关掉窗口就没了） */
+function startSession(req, res, user, options) {
+  const remember = Boolean(options && options.remember);
+  const now = Date.now();
+  const token = Users.signToken(
+    { uid: user.id, tv: Number(user.tokenVersion) || 1, iat: now, exp: now + Users.TOKEN_TTL_MS },
+    authSecret
+  );
+  res.setHeader(
+    'set-cookie',
+    Users.sessionCookie(token, {
+      maxAgeSeconds: remember ? Math.floor(Users.TOKEN_TTL_MS / 1000) : 0,
+      secure: isSecure(req),
+    })
+  );
+}
+
+/** 需要登录的接口统一从这儿过 */
+function requireUser(req, res) {
+  if (authBroken) {
+    json(res, 503, { ok: false, message: AUTH_BROKEN, code: 'auth_broken' });
+    return null;
+  }
+  const user = currentUser(req);
+  if (!user) {
+    json(res, 401, { ok: false, message: '需要先登录', code: 'unauthorized' });
+    return null;
+  }
+  return user;
+}
+
+/** 限速的键：**IP + 名字**。按名字而不是只按 IP，是为了让同一台机器上两个人互不连坐 */
+function limitKey(req, name) {
+  const ip = (req.socket && req.socket.remoteAddress) || 'unknown';
+  return `${ip}|${AuthRules.nameKey(name)}`;
+}
+
+async function initAuth() {
+  try {
+    authSecret = await Users.loadSecret({ file: SECRET_FILE });
+    await users.init();
+    authBroken = null;
+  } catch (err) {
+    // 密钥拿不到 / 账号文件坏了：把原因留住，登录注册停用。
+    // 而且**绝不能**顺手把文件当成空的（那等于让所有人重新注册一遍，见 lib/users.js）
+    authBroken = err;
+    console.error(`[auth] ${AUTH_BROKEN}：${err.message}`);
   }
 }
 
@@ -332,7 +442,7 @@ const sizeOfRecord = (size) => {
 
 /**
  * 把一张「已经拿到手的东西」存成记录。
- * @param {object} input {id, startedAt, prompt, finalPrompt, style, size, quality, model, engine, stored, notes, kind, parent}
+ * @param {object} input {id, owner, startedAt, prompt, finalPrompt, style, size, quality, model, engine, stored, notes, kind, parent}
  */
 async function persistImage(input) {
   const i = input;
@@ -340,6 +450,8 @@ async function persistImage(input) {
   const dims = sizeOfRecord(i.size);
   return store.create({
     id: i.id,
+    // 谁做的这张图：登录了是账号，没登录是 local
+    owner: i.owner,
     createdAt: i.startedAt,
     prompt: i.prompt,
     finalPrompt: i.finalPrompt,
@@ -371,6 +483,7 @@ async function persistRemoteOnly(input) {
   const dims = sizeOfRecord(i.size);
   return store.create({
     id: i.id,
+    owner: i.owner,
     createdAt: i.startedAt,
     prompt: i.prompt,
     finalPrompt: i.finalPrompt,
@@ -425,6 +538,7 @@ async function persistImages(input) {
       records.push(
         await persistImage({
           id,
+          owner: i.owner,
           startedAt: i.startedAt,
           prompt: i.prompt,
           finalPrompt: i.finalPrompt,
@@ -459,6 +573,7 @@ async function persistImages(input) {
     records.push(
       await persistRemoteOnly({
         id,
+        owner: i.owner,
         startedAt: i.startedAt,
         prompt: i.prompt,
         finalPrompt: i.finalPrompt,
@@ -536,6 +651,8 @@ async function handleGenerate(req, res) {
   const notes = [picked.note, request.sizeNote, request.qualityNote].filter(Boolean);
   // 旧版界面还会带 n 上来。一次只出一张，别让「以为要了 2 张」这种错觉留着
   if (Number(body.n) > 1) notes.push('一次只出一张，已忽略请求里的张数');
+  // 这张图归谁：登录了就是账号，没登录就是本机那一桶
+  const owner = ownerOf(req);
 
   const ctrl = new AbortController();
   // 客户端走了就中止上游请求。听 res 而不是 req：请求体读完 req 也会 close，
@@ -573,6 +690,7 @@ async function handleGenerate(req, res) {
     }
 
     const result = await persistImages({
+      owner,
       startedAt,
       prompt,
       finalPrompt: request.finalPrompt,
@@ -626,6 +744,7 @@ async function handleGenerate(req, res) {
   if (painted.capped) localNotes.push(`离线显影把最长边压到 ${Offline.CAP_MAX_SIDE}px，接上 Key 之后就按真实尺寸出图`);
   const record = await persistImage({
     id: store.newId('img'),
+    owner,
     startedAt,
     prompt,
     finalPrompt: request.finalPrompt,
@@ -648,12 +767,15 @@ async function handleGenerate(req, res) {
  * 取原图。两种来源：
  *   1. `sourceId`：历史里的一张（最常见 —— 从相纸上点「编辑」）
  *   2. `sourceB64`：浏览器读进来的本地图片（data URL）
+ *
+ * `scope` 是「按谁的东西取」：给了它，别人的图就取不到（拿别人的 id 也只会得到「已经不在了」）。
  */
-async function loadSourceImage(body) {
+async function loadSourceImage(body, scope) {
   const sourceId = String(body.sourceId || '').trim();
   if (sourceId) {
-    const record = await store.get(sourceId);
-    if (!record) return { ok: false, message: '要改的那张图已经不在了' };
+    const source = scope || store;
+    const record = await source.get(sourceId);
+    if (!record) return { ok: false, message: '要改的那张图已经不在了（或者不是你做的）' };
     if (!record.file) return { ok: false, message: '那张图没存到本地（只有上游链接），没法作为原图' };
     const file = store.resolveImage(record.file);
     try {
@@ -693,7 +815,10 @@ async function handleEdit(req, res) {
     return json(res, 400, { ok: false, message: '写一句「要怎么改」，例如：把背景换成夜景，人物保留' });
   }
 
-  const source = await loadSourceImage(body);
+  // 原图只能是自己做的那些（拿别人的图当原图 = 跨账号取图）
+  const scope = scopeOf(req);
+  const owner = scope.owner;
+  const source = await loadSourceImage(body, scope);
   if (!source.ok) return json(res, 400, { ok: false, message: source.message });
 
   const picked = registry.resolveImageModel(body.model);
@@ -760,6 +885,7 @@ async function handleEdit(req, res) {
     }
 
     const result = await persistImages({
+      owner,
       startedAt,
       prompt,
       finalPrompt: request.finalPrompt,
@@ -822,6 +948,7 @@ async function handleEdit(req, res) {
   }
   const record = await persistImage({
     id: store.newId('img'),
+    owner,
     startedAt,
     prompt,
     finalPrompt: request.finalPrompt,
@@ -901,6 +1028,8 @@ async function handleImport(req, res) {
   try {
     record = await persistImage({
       id,
+      // 导入进来的图归「导入它的这个人」
+      owner: ownerOf(req),
       startedAt,
       prompt: Styles.cleanPrompt(body.prompt) || '（从链接导入）',
       finalPrompt: Styles.cleanPrompt(body.prompt) || '',
@@ -923,13 +1052,29 @@ async function handleImport(req, res) {
 
 /* ── 历史记录 ───────────────────────────────────────────── */
 
+/**
+ * 历史记录。**一律按当前主人（scopeOf）取用**：
+ * 拿到别人的 id 只会得到「已经不在了」，而不是偷偷给出去。
+ */
 async function handleHistory(req, res, url, method) {
   const parts = url.pathname.split('/').filter(Boolean); // ['api','history', id?, action?]
   const id = parts[2] ? decodeURIComponent(parts[2]) : '';
   const action = parts[3] || '';
+  const scope = scopeOf(req);
+  const owner = scope.owner;
+
+  // 「把本机那些（没登录时做的）认领到我的账号」—— 只在登录后可用。
+  // 注意要按整条路径判：/api/history/claim 里的 claim 会被当成 id 解析出来
+  if (method === 'POST' && url.pathname === '/api/history/claim') {
+    const user = requireUser(req, res);
+    if (!user) return undefined;
+    const out = await scope.claimLocal();
+    if (!out.ok) return json(res, 400, { ok: false, code: 'not_logged_in', message: out.message });
+    return json(res, 200, { ok: true, claimed: out.claimed, owners: await store.owners() });
+  }
 
   if (method === 'GET' && id && action === 'download') {
-    const record = await store.get(id);
+    const record = await scope.get(id);
     if (!record) return json(res, 404, { ok: false, message: '这张图已经不在了' });
     if (!record.file) {
       return json(res, 409, {
@@ -958,33 +1103,40 @@ async function handleHistory(req, res, url, method) {
   }
 
   if (method === 'GET' && id) {
-    const record = await store.get(id);
+    const record = await scope.get(id);
     if (!record) return json(res, 404, { ok: false, message: '这张图已经不在了' });
     return json(res, 200, { ok: true, record });
   }
 
   if (method === 'GET') {
-    const out = await store.list({
+    const out = await scope.list({
       q: url.searchParams.get('q') || '',
       limit: Number(url.searchParams.get('limit')) || 50,
       offset: Number(url.searchParams.get('offset')) || 0,
     });
-    const stats = await store.stats();
-    return json(res, 200, Object.assign({ ok: true }, out, { stats }));
+    const stats = await scope.stats();
+    // 「本机还有 N 张没归属账号」：登录之后抽屉里那行提示要用
+    let localCount = 0;
+    if (owner !== AuthRules.LOCAL_OWNER) {
+      localCount = (await store.owners())[AuthRules.LOCAL_OWNER] || 0;
+    }
+    return json(res, 200, Object.assign({ ok: true }, out, { stats, localCount, owner }));
   }
 
   if (method === 'DELETE' && !id) {
     if (url.searchParams.get('confirm') !== '1') {
       return json(res, 400, { ok: false, message: '清空历史需要 confirm=1' });
     }
-    const removed = await store.clear();
-    // 图删了，挂在社区里的那份也没图可看了 —— 一起撤下来，别留一堆破图
-    const unshared = community.clear();
+    const removed = await scope.clear();
+    // 图删了，挂在社区里的那份也没图可看了 —— **只撤自己挂的**，别动别人的
+    const unshared = community.clear(owner);
     return json(res, 200, { ok: true, removed, unshared });
   }
 
   if (method === 'DELETE' && id) {
-    const removed = await store.remove(id);
+    const record = await scope.get(id);
+    if (!record) return json(res, 404, { ok: false, message: '这张图已经不在了' });
+    const removed = await scope.remove(id);
     if (!removed) return json(res, 404, { ok: false, message: '这张图已经不在了' });
     const unshared = community.removeByRecord(id);
     return json(res, 200, { ok: true, id, unshared });
@@ -998,8 +1150,10 @@ async function handleHistory(req, res, url, method) {
 const PRESET_ROUTE = '/api/presets/saved';
 
 async function handlePresets(req, res, url, method) {
+  const owner = ownerOf(req);
+
   if (method === 'GET') {
-    return json(res, 200, Object.assign({ ok: true }, presets.list()));
+    return json(res, 200, Object.assign({ ok: true }, presets.list(owner)));
   }
 
   if (method === 'POST') {
@@ -1009,17 +1163,27 @@ async function handlePresets(req, res, url, method) {
     } catch (err) {
       return json(res, 400, { ok: false, message: err.message });
     }
-    const out = presets.add(body.preset || body);
+    const out = presets.add(body.preset || body, owner);
     if (!out.ok) return json(res, 400, { ok: false, message: out.message });
-    return json(res, 200, Object.assign({ ok: true }, presets.list(), { preset: out.preset, replaced: out.replaced }));
+    return json(
+      res,
+      200,
+      Object.assign({ ok: true }, presets.list(owner), { preset: out.preset, replaced: out.replaced })
+    );
   }
 
   if (method === 'DELETE') {
     const id = decodeURIComponent(url.pathname.slice(PRESET_ROUTE.length).replace(/^\/+/, ''));
     if (!id) return json(res, 400, { ok: false, message: '缺少预设 id' });
-    const removed = presets.remove(id);
-    if (!removed) return json(res, 404, { ok: false, message: '这个预设已经不在了' });
-    return json(res, 200, Object.assign({ ok: true, id }, presets.list()));
+    const out = presets.remove(id, owner);
+    if (!out.ok) {
+      return json(res, out.code === 'not_owner' ? 403 : 404, {
+        ok: false,
+        code: out.code,
+        message: out.message,
+      });
+    }
+    return json(res, 200, Object.assign({ ok: true, id }, presets.list(owner)));
   }
 
   return json(res, 405, { ok: false, message: '不支持的方法' });
@@ -1031,7 +1195,9 @@ async function handleCommunity(req, res, url, method) {
   const parts = url.pathname.split('/').filter(Boolean); // ['api','community', id?, 'like'?]
   const id = parts[2] ? decodeURIComponent(parts[2]) : '';
   const action = parts[3] || '';
-  const viewerId = String(req.headers['x-viewer-id'] || url.searchParams.get('viewer') || '').slice(0, 40);
+  const owner = ownerOf(req);
+  // 点赞按谁算：登录了是账号，没登录是浏览器那个随机 id
+  const viewerId = viewerKeyOf(req, url);
 
   if (method === 'GET' && !id) {
     const out = community.list({
@@ -1039,14 +1205,17 @@ async function handleCommunity(req, res, url, method) {
       limit: Number(url.searchParams.get('limit')) || 24,
       offset: Number(url.searchParams.get('offset')) || 0,
       viewerId,
+      owner,
     });
-    return json(res, 200, Object.assign({ ok: true }, out));
+    return json(res, 200, Object.assign({ ok: true }, out, { owner }));
   }
 
   if (method === 'GET' && id) {
     const entry = community.get(id);
     if (!entry) return json(res, 404, { ok: false, message: '这条分享已经不在了' });
-    return json(res, 200, { ok: true, entry, viewerId });
+    // 单条也要带上「是不是我挂的」，界面据此决定显示不显示「撤下」
+    const view = community.list({ limit: 60, viewerId, owner }).items.find((e) => e.id === id);
+    return json(res, 200, { ok: true, entry: view || entry, viewerId });
   }
 
   if (method === 'POST' && !id) {
@@ -1056,16 +1225,19 @@ async function handleCommunity(req, res, url, method) {
     } catch (err) {
       return json(res, 400, { ok: false, message: err.message });
     }
-    const record = await store.get(String(body.recordId || ''));
-    if (!record) return json(res, 404, { ok: false, message: '要分享的那张图已经不在了' });
+    // **只能分享自己的图**：不是自己的记录，连取都取不到
+    const record = await store.scope(owner).get(String(body.recordId || ''));
+    if (!record) return json(res, 404, { ok: false, message: '要分享的那张图已经不在了（或者不是你做的）' });
     if (!record.file) {
       return json(res, 400, { ok: false, message: '这张没存到本地（只有上游临时链接），分享出去会失效' });
     }
     const out = community.add({
+      owner,
       recordId: record.id,
       file: record.file,
       mime: record.mime,
-      author: body.author,
+      // 署名默认用账号名（登录时），没填就用账号名，再没有就是「匿名」
+      author: body.author || (currentUser(req) || {}).name,
       note: body.note,
       prompt: record.optimized && record.optimized.prompt ? record.optimized.prompt : record.prompt,
       hidePrompt: body.hidePrompt,
@@ -1074,10 +1246,16 @@ async function handleCommunity(req, res, url, method) {
       styleLabel: record.style && record.style.label,
       size: record.size && record.size.actual,
     });
-    if (!out.ok) return json(res, 400, { ok: false, message: out.message });
+    if (!out.ok) {
+      return json(res, out.code === 'not_owner' ? 403 : 400, {
+        ok: false,
+        code: out.code,
+        message: out.message,
+      });
+    }
     return json(res, 200, {
       ok: true,
-      entry: community.list({ viewerId }).items.find((e) => e.recordId === record.id) || null,
+      entry: community.list({ viewerId, owner, limit: 60 }).items.find((e) => e.recordId === record.id) || null,
       updated: out.updated,
       count: community.count(),
     });
@@ -1091,20 +1269,177 @@ async function handleCommunity(req, res, url, method) {
   }
 
   if (method === 'DELETE' && id) {
-    const removed = community.remove(id);
-    if (!removed) return json(res, 404, { ok: false, message: '这条分享已经不在了' });
+    // **只能撤自己挂的**：别人的条目在这里是 403，不是 404（找得到，但你没这个权限）
+    const out = community.remove(id, owner);
+    if (!out.ok) {
+      return json(res, out.code === 'not_owner' ? 403 : 404, {
+        ok: false,
+        code: out.code,
+        message: out.message,
+      });
+    }
     return json(res, 200, { ok: true, id, count: community.count() });
   }
 
   if (method === 'DELETE' && !id) {
-    // 按图片撤销分享：?recordId=xxx
+    // 按图片撤销分享：?recordId=xxx —— 同样是「只能撤自己挂的」
     const recordId = url.searchParams.get('recordId') || '';
     if (!recordId) return json(res, 400, { ok: false, message: '缺少 recordId' });
+    const hit = community.byRecord(recordId);
+    if (!hit) return json(res, 200, { ok: true, removed: 0, count: community.count() });
+    if (AuthRules.ownsThing(hit, owner) === false) {
+      return json(res, 403, {
+        ok: false,
+        code: 'not_owner',
+        message: '这条不是你挂上去的，撤不了',
+      });
+    }
     const removed = community.removeByRecord(recordId);
     return json(res, 200, { ok: true, removed, count: community.count() });
   }
 
   return json(res, 405, { ok: false, message: '不支持的方法' });
+}
+
+/* ── 账号接口 ───────────────────────────────────────────── */
+/**
+ * 这几条路的形状都一样：同源检查（在路由入口统一做）→ 读体 → 干事 → 回 publicUser。
+ * 「谁能注册」由 AIG_ALLOW_REGISTER 控制；「谁能登录」由 data/users.json 决定。
+ */
+async function handleAuth(req, res, url, method) {
+  const route = url.pathname;
+
+  // 当前登录的是谁。没登录也回 200（user: null）—— 这不是错误，是「本地模式」
+  if (route === '/api/auth/me' && method === 'GET') {
+    const user = currentUser(req);
+    return json(res, 200, {
+      ok: true,
+      user: AuthRules.publicUser(user),
+      owner: ownerOf(req),
+      registerOpen: REGISTER_OPEN,
+      accounts: users.count(),
+      localCount:
+        user ? (await store.owners())[AuthRules.LOCAL_OWNER] || 0 : 0,
+      authError: authBroken ? AUTH_BROKEN : null,
+    });
+  }
+
+  if (route === '/api/auth/register' && method === 'POST') {
+    if (authBroken) return json(res, 503, { ok: false, message: AUTH_BROKEN, code: 'auth_broken' });
+    if (!REGISTER_OPEN) {
+      return json(res, 403, {
+        ok: false,
+        code: 'register_closed',
+        message: '这台服务关了注册（AIG_ALLOW_REGISTER=0）',
+      });
+    }
+    const body = await readBody(req).catch(() => ({}));
+    const key = limitKey(req, body.name);
+    const gate = loginLimiter.check(key);
+    if (!gate.allowed) {
+      return json(res, 429, {
+        ok: false,
+        code: 'rate_limited',
+        message: `试得有点频繁，请等 ${Math.ceil(gate.retryAfterMs / 1000)} 秒再试`,
+      });
+    }
+    const result = await users.register({ name: body.name, password: body.password });
+    if (!result.ok) {
+      loginLimiter.fail(key);
+      return json(res, 400, { ok: false, message: result.error, code: result.code });
+    }
+    loginLimiter.succeed(key);
+    startSession(req, res, result.user, { remember: body.remember === true });
+    // 恢复码只在这一次响应里出现：界面必须当场让用户抄下来，服务端也存不回来
+    return json(res, 200, {
+      ok: true,
+      user: AuthRules.publicUser(result.user),
+      owner: result.user.id,
+      recoveryCode: result.recoveryCode,
+    });
+  }
+
+  if (route === '/api/auth/login' && method === 'POST') {
+    if (authBroken) return json(res, 503, { ok: false, message: AUTH_BROKEN, code: 'auth_broken' });
+    const body = await readBody(req).catch(() => ({}));
+    const key = limitKey(req, body.name);
+    const gate = loginLimiter.check(key);
+    if (!gate.allowed) {
+      return json(res, 429, {
+        ok: false,
+        code: 'rate_limited',
+        message: `试得有点频繁，请等 ${Math.ceil(gate.retryAfterMs / 1000)} 秒再试`,
+      });
+    }
+    const result = await users.verify({ name: body.name, password: body.password });
+    if (!result.ok) {
+      loginLimiter.fail(key);
+      return json(res, 401, { ok: false, message: result.error, code: result.code });
+    }
+    loginLimiter.succeed(key);
+    startSession(req, res, result.user, { remember: body.remember === true });
+    return json(res, 200, {
+      ok: true,
+      user: AuthRules.publicUser(result.user),
+      owner: result.user.id,
+      localCount: (await store.owners())[AuthRules.LOCAL_OWNER] || 0,
+    });
+  }
+
+  if (route === '/api/auth/logout' && method === 'POST') {
+    // 退出只是把浏览器手里那张票作废。**作品一个字节都不动** ——
+    // 退出之后回到的是「本机（local）」那一桶，不是空的。
+    res.setHeader('set-cookie', Users.clearSessionCookie());
+    return json(res, 200, { ok: true, user: null, owner: AuthRules.LOCAL_OWNER });
+  }
+
+  if (route === '/api/auth/recover' && method === 'POST') {
+    if (authBroken) return json(res, 503, { ok: false, message: AUTH_BROKEN, code: 'auth_broken' });
+    const body = await readBody(req).catch(() => ({}));
+    const key = limitKey(req, body.name);
+    const gate = loginLimiter.check(key);
+    if (!gate.allowed) {
+      return json(res, 429, {
+        ok: false,
+        code: 'rate_limited',
+        message: `试得有点频繁，请等 ${Math.ceil(gate.retryAfterMs / 1000)} 秒再试`,
+      });
+    }
+    const result = await users.recover({ name: body.name, code: body.code, newPassword: body.newPassword });
+    if (!result.ok) {
+      loginLimiter.fail(key);
+      return json(res, result.code === 'no_recovery' ? 409 : 400, {
+        ok: false,
+        message: result.error,
+        code: result.code,
+      });
+    }
+    loginLimiter.succeed(key);
+    // 恢复成功就等于登录成功：别的设备上的旧票已经作废，这里给这张补一张新的
+    startSession(req, res, result.user, { remember: body.remember === true });
+    return json(res, 200, {
+      ok: true,
+      user: AuthRules.publicUser(result.user),
+      owner: result.user.id,
+      recoveryCode: result.recoveryCode,
+    });
+  }
+
+  if (route === '/api/auth/password' && method === 'POST') {
+    const user = requireUser(req, res);
+    if (!user) return undefined;
+    const body = await readBody(req).catch(() => ({}));
+    const result = await users.setPassword(user.id, {
+      oldPassword: body.oldPassword,
+      newPassword: body.newPassword,
+    });
+    if (!result.ok) return json(res, 400, { ok: false, message: result.error, code: result.code });
+    // 改密码会让 tokenVersion +1（别处的旧令牌立刻失效），所以**给自己补发一张新的**
+    startSession(req, res, result.user, { remember: body.remember === true });
+    return json(res, 200, { ok: true, user: AuthRules.publicUser(result.user), owner: result.user.id });
+  }
+
+  return json(res, 404, { ok: false, message: '没有这个接口：' + route });
 }
 
 /* ── 图片文件 ───────────────────────────────────────────── */
@@ -1140,13 +1475,16 @@ async function handleImageFile(req, res, url) {
 /* ── 静态文件 ───────────────────────────────────────────── */
 
 /**
- * 前后端共用的一份纯函数（尺寸表 / 风格表 / 提示词拼法）挂在这里。
+ * 前后端共用的一份纯函数挂在这里。
  *
- * 为什么单独放行：lib/ 里别的东西（上游接入、落盘、Key）只在服务端跑，
- * 浏览器既不需要、也不该拿到；styles.js 是纯数据 + 纯函数，没有秘密，
- * 而且必须和服务器用的是同一份，界面上的预览才不会和真正发出去的对不上。
+ * 为什么单独放行：lib/ 里别的东西（上游接入、落盘、Key、账号哈希）只在服务端跑，
+ * 浏览器既不需要、也不该拿到；这两个是纯数据 + 纯函数，没有秘密，
+ * 而且必须和服务器用的是同一份，界面上的预览 / 校验才不会和真正发出去的对不上。
  */
-const SHARED_FILES = new Map([['/lib/styles.js', path.join(ROOT, 'lib', 'styles.js')]]);
+const SHARED_FILES = new Map([
+  ['/lib/styles.js', path.join(ROOT, 'lib', 'styles.js')],
+  ['/lib/auth-rules.js', path.join(ROOT, 'lib', 'auth-rules.js')],
+]);
 
 function serveFile(res, file, options) {
   const o = options || {};
@@ -1203,7 +1541,8 @@ async function handle(req, res) {
   }
 
   if (url.pathname === '/api/health' && method === 'GET') {
-    const stats = await store.stats();
+    const user = currentUser(req);
+    const stats = await store.stats(user ? user.id : AuthRules.LOCAL_OWNER);
     return json(res, 200, {
       ok: true,
       app: 'ai-image-generator',
@@ -1217,7 +1556,9 @@ async function handle(req, res) {
       },
       history: { count: stats.count, bytes: stats.bytes },
       community: { count: community.count() },
-      savedPresets: presets.list().saved.length,
+      savedPresets: presets.list(ownerOf(req)).saved.length,
+      accounts: { count: users.count(), registerOpen: REGISTER_OPEN, broken: Boolean(authBroken) },
+      owner: ownerOf(req),
       presets: Styles.listPresets(),
     });
   }
@@ -1232,6 +1573,9 @@ async function handle(req, res) {
   if (url.pathname === '/api/images/generate' && method === 'POST') return handleGenerate(req, res);
   if (url.pathname === '/api/images/edit' && method === 'POST') return handleEdit(req, res);
   if (url.pathname === '/api/images/import' && method === 'POST') return handleImport(req, res);
+  if (url.pathname === '/api/auth/me' || url.pathname.startsWith('/api/auth/')) {
+    return handleAuth(req, res, url, method);
+  }
   if (url.pathname === PRESET_ROUTE || url.pathname.startsWith(PRESET_ROUTE + '/')) {
     return handlePresets(req, res, url, method);
   }
@@ -1284,6 +1628,17 @@ function banner(actualPort, listed, chat) {
   }
   console.log('  历史目录：' + path.join(DATA_DIR, 'history'));
   console.log('  图片目录：' + path.join(DATA_DIR, 'images'));
+  if (authBroken) {
+    console.log('  账号：读不了账号文件，登录 / 注册暂时停用（出图不受影响）');
+  } else if (users.count() === 0) {
+    console.log(
+      REGISTER_OPEN
+        ? '  账号：还没有账号，页面右上角可以注册（不登录也能用，作品记在「本机」那一桶）'
+        : '  账号：还没有账号，而且注册关着（AIG_ALLOW_REGISTER=0）—— 用 scripts/reset-password.js 也建不了，先打开注册'
+    );
+  } else {
+    console.log(`  账号：${users.count()} 个（登录后只看得到自己的作品；不登录就是本机模式）`);
+  }
   console.log('  按 Ctrl+C 停止。');
 }
 
@@ -1316,6 +1671,8 @@ function start(options) {
       const actual = server.address().port;
 
       await store.ready().catch((err) => console.warn('[store] 初始化失败：' + err.message));
+      // 账号：拿密钥、读账号文件。读坏了就把登录注册停掉（出图照常），原因记在 authBroken
+      await initAuth();
 
       let listed = null;
       let chat = null;

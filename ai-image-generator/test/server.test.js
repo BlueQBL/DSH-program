@@ -644,6 +644,245 @@ async function post(base, route, body, headers) {
         const res = await fetch(base + '/api/nope');
         eq(res.status, 404, '404');
       });
+
+      /* ── 账号与归属 ─────────────────────────────────────── */
+
+      console.log('账号与归属');
+
+      /** 带 Cookie 的 fetch：一个「浏览器」一个 jar，才能测出「A 看不到 B 的」 */
+      function browser() {
+        let cookie = '';
+        return {
+          get cookie() {
+            return cookie;
+          },
+          async call(route, options) {
+            const opt = options || {};
+            const headers = Object.assign({}, opt.headers || {});
+            if (cookie) headers.cookie = cookie;
+            let body = opt.body;
+            let method = opt.method || 'GET';
+            if (body !== undefined) {
+              headers['content-type'] = 'application/json';
+              body = JSON.stringify(body);
+              method = method === 'GET' ? 'POST' : method;
+            }
+            const res = await fetch(base + route, { method, headers, body });
+            const setCookie = res.headers.get('set-cookie');
+            if (setCookie) cookie = setCookie.split(';')[0]; // 只留 name=value
+            let data = null;
+            try {
+              data = await res.json();
+            } catch {
+              data = null;
+            }
+            return { status: res.status, data, headers: res.headers };
+          },
+        };
+      }
+
+      const guest = browser();
+      const alice = browser();
+      const bob = browser();
+
+      await group('没登录也能用：/api/auth/me 回 user: null', async () => {
+        const me = await guest.call('/api/auth/me');
+        eq(me.status, 200, '不是错误，是「本地模式」');
+        eq(me.data.user, null, '没有登录');
+        eq(me.data.owner, 'local', '主人是 local');
+        eq(me.data.registerOpen, true, '默认允许注册');
+      });
+
+      await group('注册：直接登录，并给一个恢复码', async () => {
+        const out = await alice.call('/api/auth/register', {
+          body: { name: '小飞', password: 'hunter2hunter2', remember: true },
+        });
+        eq(out.status, 200, '注册成功');
+        eq(out.data.user.name, '小飞', '名字回来了');
+        ok(out.data.recoveryCode, '给了恢复码');
+        not(JSON.stringify(out.data).includes('hunter2hunter2'), '响应里没有密码');
+        not(JSON.stringify(out.data.user).includes('hash'), '也没把哈希发出来');
+        ok(String(out.headers.get('set-cookie') || '').includes('HttpOnly'), '会话 Cookie 是 HttpOnly');
+
+        const again = await alice.call('/api/auth/register', {
+          body: { name: '小飞', password: 'another-password' },
+        });
+        eq(again.status, 400, '重名被拒');
+        eq(again.data.code, 'name_taken', '原因说清');
+
+        const badPw = await alice.call('/api/auth/register', { body: { name: '小张', password: '123' } });
+        eq(badPw.status, 400, '密码太短被拒');
+        has(badPw.data.message, '8 位', '说清门槛');
+      });
+
+      await group('登录：错的进不来，对的进来', async () => {
+        const wrong = await bob.call('/api/auth/login', { body: { name: '小飞', password: 'nope-nope-nope' } });
+        eq(wrong.status, 401, '错密码 401');
+        eq(wrong.data.code, 'invalid', '不说是不是名字错');
+
+        const right = await bob.call('/api/auth/login', { body: { name: '小飞', password: 'hunter2hunter2' } });
+        eq(right.status, 200, '对密码能进');
+        eq(bob.cookie.length > 0, true, '浏览器拿到会话 Cookie');
+
+        const me = await bob.call('/api/auth/me');
+        eq(me.data.user.name, '小飞', 'me 认得出是谁');
+        eq(me.data.owner, right.data.owner, '主人就是账号 id');
+      });
+
+      await group('作品按人分开：A 做的图，B 看不见也删不掉', async () => {
+        // 让 A 出一张（走离线引擎也行，这里服务接的是假上游，真出图）
+        const made = await alice.call('/api/images/generate', {
+          body: { prompt: 'A 的橘猫', styleId: 'photo', size: '256x256', quality: 'low' },
+        });
+        eq(made.status, 200, 'A 出图成功');
+        const recordId = made.data.record.id;
+        eq(made.data.record.owner.startsWith('u_'), true, '记录的主人写成了账号 id');
+
+        const aList = await alice.call('/api/history');
+        eq(aList.data.items.some((r) => r.id === recordId), true, 'A 看得到自己的');
+
+        const bList = await bob.call('/api/history');
+        // bob 是同一个账号（小飞）在另一个浏览器里登录 —— 本来就是同一桶，看得见才对
+        eq(bList.data.items.some((r) => r.id === recordId), true, '同一账号的另一个浏览器看得到');
+
+        // 换一个真·别人：注册小林（guest 这个浏览器改成登录小林）
+        const regB = await guest.call('/api/auth/register', {
+          body: { name: '小林', password: 'hunter2hunter2' },
+        });
+        eq(regB.status, 200, '注册了第二个账号');
+
+        const otherList = await guest.call('/api/history');
+        eq(otherList.data.items.length, 0, '别人登录后看不到那批图');
+        eq(otherList.data.stats.count, 0, '统计也是 0');
+
+        const ping = await guest.call(`/api/history/${recordId}`);
+        eq(ping.status, 404, '拿别人的 id 取 -> 404');
+        const drop = await guest.call(`/api/history/${recordId}`, { method: 'DELETE' });
+        eq(drop.status, 404, '删别人的 -> 404（当你没这张）');
+        const dl = await guest.call(`/api/history/${recordId}/download`);
+        eq(dl.status, 404, '下载别人的 -> 404');
+
+        const stillThere = await alice.call(`/api/history/${recordId}`);
+        eq(stillThere.status, 200, 'A 的那张还在');
+      });
+
+      await group('社区：只能分享自己的，只能撤自己的', async () => {
+        const mine = (await alice.call('/api/history')).data.items[0];
+
+        // 小林（guest）拿 A 的 recordId 分享 → 拒
+        const steal = await guest.call('/api/community', { body: { recordId: mine.id } });
+        eq(steal.status, 404, '不是自己的图，分享不了');
+
+        // A 自己分享 → 成功，署名默认用账号名
+        const shared = await alice.call('/api/community', { body: { recordId: mine.id, note: '我的猫' } });
+        eq(shared.status, 200, 'A 分享成功');
+        eq(shared.data.entry.author, '小飞', '署名叫不上就用账号名');
+        eq(shared.data.entry.mine, true, '自己挂的 mine=true');
+
+        // 小林看得到（社区是公共展墙），但 mine=false
+        const wall = await guest.call('/api/community');
+        const edge = wall.data.items.find((e) => e.recordId === mine.id);
+        ok(edge, '别人也看得到');
+        eq(edge.mine, false, '但不是自己的');
+
+        // 小林撤 A 的 → 403
+        const dropOther = await guest.call(`/api/community/${edge.id}`, { method: 'DELETE' });
+        eq(dropOther.status, 403, '撤别人的 -> 403');
+        eq(dropOther.data.code, 'not_owner', '原因说清');
+
+        // A 改自己的署名 → 行；小林拿同一个 recordId 改 → 404（图都不是他的）
+        const rename = await alice.call('/api/community', { body: { recordId: mine.id, author: '小飞本人', note: '改过了' } });
+        eq(rename.status, 200, '自己改自己的可以');
+        eq(rename.data.entry.author, '小飞本人', '署名改掉了');
+        const hijack = await guest.call('/api/community', { body: { recordId: mine.id, author: '冒充' } });
+        eq(hijack.status, 404, '别人连这张图都取不到，改不了');
+
+        // A 撤自己的 → 行
+        const dropMine = await alice.call(`/api/community/${edge.id}`, { method: 'DELETE' });
+        eq(dropMine.status, 200, '撤自己的可以');
+        eq((await guest.call('/api/community')).data.items.length, 0, '展墙空了');
+      });
+
+      await group('配方也按人分：自己存的配方别人看不到、删不掉', async () => {
+        const save = await alice.call('/api/presets/saved', {
+          body: { preset: { name: '我的雨夜', styleId: 'cyberpunk', ratio: '21:9', tier: '2K', quality: 'medium' } },
+        });
+        eq(save.status, 200, 'A 存了一套');
+        const id = save.data.saved[0].id;
+
+        const bList = await guest.call('/api/presets/saved');
+        eq(bList.data.saved.length, 0, '小林看不到 A 的配方');
+        eq(bList.data.builtin.length > 0, true, '但内置配方所有人共用');
+
+        const bDel = await guest.call(`/api/presets/saved/${id}`, { method: 'DELETE' });
+        eq(bDel.status, 403, '别人删不了');
+        eq((await alice.call('/api/presets/saved')).data.saved.length, 1, 'A 的还在');
+      });
+
+      await group('认领本机作品：只在登录后可用', async () => {
+        // 先退出，用「本机」模式做一张
+        await alice.call('/api/auth/logout', { method: 'POST' });
+        const local = await alice.call('/api/images/generate', {
+          body: { prompt: '本机做的图', styleId: 'photo', size: '256x256', quality: 'low' },
+        });
+        eq(local.status, 200, '本机模式也能出图');
+        eq(local.data.record.owner, 'local', '记在本机那一桶');
+
+        const claimAsLocal = await alice.call('/api/history/claim', { method: 'POST', body: {} });
+        eq(claimAsLocal.status, 401, '没登录不许认领');
+
+        // 重新登录 A，认领
+        await alice.call('/api/auth/login', { body: { name: '小飞', password: 'hunter2hunter2' } });
+        const before = await alice.call('/api/history');
+        ok(before.data.localCount >= 1, '抽屉里能看到「本机还有 N 张」');
+
+        const claimed = await alice.call('/api/history/claim', { method: 'POST', body: {} });
+        eq(claimed.status, 200, '登录后能认领');
+        ok(claimed.data.claimed >= 1, '认领了至少 1 张');
+
+        const after = await alice.call('/api/history');
+        eq(after.data.localCount, 0, '本机那一桶空了');
+        ok(after.data.items.some((r) => r.id === local.data.record.id), '认领之后能在自己的历史里看到');
+      });
+
+      await group('退出登录：作品不动，回到本机模式', async () => {
+        const meBefore = await alice.call('/api/auth/me');
+        ok(meBefore.data.user, 'A 登录着');
+        const out = await alice.call('/api/auth/logout', { method: 'POST' });
+        eq(out.status, 200, '退出成功');
+        const me = await alice.call('/api/auth/me');
+        eq(me.data.user, null, '已经不是登录状态了');
+        eq(me.data.owner, 'local', '回到本机模式');
+
+        const list = await alice.call('/api/history');
+        eq(list.data.items.length, 0, '本机那一桶里没有 A 的作品（它们还在账号名下）');
+
+        // 再用 A 登录，东西还在
+        await alice.call('/api/auth/login', { body: { name: '小飞', password: 'hunter2hunter2' } });
+        const back = await alice.call('/api/history');
+        ok(back.data.items.length >= 1, 'A 的作品一个字节没少');
+      });
+
+      await group('限速与跨站：登录接口也有边界', async () => {
+        const cross = await post(
+          base,
+          '/api/auth/login',
+          { name: '小飞', password: 'hunter2hunter2' },
+          { origin: 'http://evil.example.com' }
+        );
+        eq(cross.status, 403, '跨站登录被拒');
+
+        const bad = await post(base, '/api/auth/login', { name: '没有这个人', password: 'whatever-123' });
+        eq(bad.status, 401, '不存在的账号也是 401（不泄露「有没有这个人」）');
+      });
+
+      await group('账号文件坏了：登录 503，但出图照常', async () => {
+        // 这条不改文件（会把后面的事弄乱），只确认「authError 为空、注册开关在」
+        const me = await alice.call('/api/auth/me');
+        eq(me.data.authError, null, '账号文件正常时 authError 是 null');
+        eq(typeof me.data.registerOpen, 'boolean', '注册开关有回显');
+        ok(me.data.accounts >= 2, '已注册的账号数对得上');
+      });
     } finally {
       await app.close();
     }

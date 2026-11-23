@@ -1463,6 +1463,130 @@ body.drawer-resizing {
   display: none;
 }
 
+/* 抽屉里那行说明旁边的动作（例如「认领本机作品」） */
+.drawer__note .btn {
+  margin-left: 8px;
+}
+
+/* ── 账号：页头小章 + 登录对话框 ─────────────────────────── */
+
+/*
+ * 页头那个小章只有两种样子：没登录是一枚空章（「登录」），
+ * 登录了是首字母 + 名字。颜色按名字算（auth-rules.js 的 avatarColorFor），不用存。
+ */
+.account {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px 4px 4px;
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  cursor: pointer;
+  max-width: 168px;
+}
+
+.account:hover {
+  border-color: var(--p500);
+  color: var(--ink);
+}
+
+.account__avatar {
+  width: 21px;
+  height: 21px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(17, 58, 88, 0.12);
+  color: #fff;
+  font-family: var(--font-body);
+  font-size: 0.72rem;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+
+.account__avatar:empty {
+  background: rgba(17, 58, 88, 0.08);
+}
+
+.account__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account--in {
+  border-color: rgba(42, 111, 151, 0.5);
+  color: var(--p700);
+}
+
+.auth__hint {
+  margin: 0 0 2px;
+  font-size: 0.76rem;
+}
+
+/*
+ * 成功提示：和「红色错误」分开处理 —— 它要显眼（蓝晒绿），而且要能自己滚进视野。
+ * 改密码 / 重置密码之后对话框里的字段没有变化，不显性说一句等于没提示。
+ */
+.auth__success {
+  margin: 4px 0 0;
+  padding: 9px 12px;
+  border: 1px solid rgba(47, 107, 79, 0.55);
+  border-left-width: 3px;
+  border-radius: var(--radius);
+  background: rgba(47, 107, 79, 0.1);
+  color: #1f5238;
+  font-size: 0.82rem;
+  line-height: 1.55;
+}
+
+.auth__success[hidden] {
+  display: none;
+}
+
+.auth__tabs {
+  margin: 2px 0 4px;
+}
+
+/* 恢复码：这是要抄走的东西，用等宽 + 大字 + 相纸底色摆出来 */
+.auth__recovery {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px dashed var(--p500);
+  border-radius: var(--radius);
+  background: rgba(42, 111, 151, 0.07);
+}
+
+.auth__recovery[hidden] {
+  display: none;
+}
+
+.auth__code {
+  margin: 6px 0;
+  font-size: 1.05rem;
+  letter-spacing: 0.16em;
+  color: var(--p700);
+  word-break: break-all;
+}
+
+.auth__more {
+  margin-top: 10px;
+  border-top: 1px solid var(--rule-soft);
+  padding-top: 8px;
+}
+
+.auth__recover {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
 .drawer__tools .segmented {
   margin-right: auto;
 }

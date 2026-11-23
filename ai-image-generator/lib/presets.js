@@ -16,6 +16,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const Styles = require('./styles.js');
+const Rules = require('./auth-rules.js');
 
 const LIMITS = {
   count: 30,
@@ -96,6 +97,8 @@ function normalizePreset(input) {
   const name = String(p.name || '').replace(/\s+/g, ' ').trim().slice(0, LIMITS.nameMax);
   return {
     id: String(p.id || ''),
+    // 谁的配方：内置的没有主人（所有人都能用），自己存的按账号分开（老数据 → local）
+    owner: Rules.normalizeOwner(p.owner),
     name,
     builtin: false,
     styleId: styleIds.includes(p.styleId) ? p.styleId : Styles.STYLES[0].id,
@@ -158,40 +161,59 @@ function createPresetStore(options) {
     }
   }
 
+  /** 这个主人存了几套 */
+  const mineOf = (owner) => {
+    const key = Rules.normalizeOwner(owner);
+    return data.presets.filter((p) => Rules.normalizeOwner(p.owner) === key);
+  };
+
   return {
     file,
-    /** 内置配方 + 用户预设 */
-    list() {
+    /**
+     * 内置配方（所有人共用）+ 自己存的（只给自己看）。
+     * 配方是「我的习惯」，不是公共设施 —— 两个人在这台机器上用，各自存各自的。
+     */
+    list(owner) {
       return {
         builtin: BUILTIN_PRESETS.map((p) => normalizePreset(p)),
-        saved: data.presets.slice(),
+        saved: mineOf(owner).slice(),
         limit: LIMITS.count,
       };
     },
-    add(input) {
-      const check = validatePreset(input);
+    add(input, owner) {
+      const key = Rules.normalizeOwner(owner);
+      const check = validatePreset(Object.assign({}, input, { owner: key }));
       if (!check.ok) return check;
-      if (data.presets.length >= LIMITS.count) {
+      const mine = mineOf(key);
+      if (mine.length >= LIMITS.count) {
         return { ok: false, message: `最多存 ${LIMITS.count} 个预设，先删一个吧` };
       }
-      // 同名就覆盖（用户心里的「保存」通常就是这个意思）
-      const exists = data.presets.findIndex((p) => p.name === check.preset.name);
+      // 同名就覆盖 —— 只在**自己的**里面找（别人的同名配方不该被顶掉）
+      const existing = mine.find((p) => p.name === check.preset.name);
       const preset = Object.assign({}, check.preset, {
-        id: exists >= 0 ? data.presets[exists].id : `ps_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-        createdAt: exists >= 0 ? data.presets[exists].createdAt || Date.now() : Date.now(),
+        owner: key,
+        id: existing ? existing.id : `ps_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        createdAt: existing ? existing.createdAt || Date.now() : Date.now(),
       });
-      if (exists >= 0) data.presets[exists] = preset;
+      const at = existing ? data.presets.indexOf(existing) : -1;
+      if (at >= 0) data.presets[at] = preset;
       else data.presets.unshift(preset);
       flush();
-      return { ok: true, preset, replaced: exists >= 0 };
+      return { ok: true, preset, replaced: at >= 0 };
     },
-    remove(id) {
+    /** 删一套自己存的配方；别人的删不动 */
+    remove(id, owner) {
       const key = String(id || '');
-      const before = data.presets.length;
+      const hit = data.presets.find((p) => p.id === key);
+      if (!hit) return { ok: false, code: 'not_found', message: '这套预设已经不在了' };
+      if (owner !== undefined && owner !== null) {
+        if (Rules.normalizeOwner(hit.owner) !== Rules.normalizeOwner(owner)) {
+          return { ok: false, code: 'not_owner', message: '这套不是你存的，删不了' };
+        }
+      }
       data.presets = data.presets.filter((p) => p.id !== key);
-      if (data.presets.length === before) return false;
       flush();
-      return true;
+      return { ok: true, id: key };
     },
   };
 }

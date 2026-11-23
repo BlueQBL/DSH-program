@@ -6,6 +6,11 @@
  *   · 先写临时文件再 rename：断电 / 崩溃不会留下半截 JSON
  *   · 图片单独存 data/images/，记录里只放文件名 —— 删记录时顺手删图，
  *     不留「孤儿图片」把磁盘慢慢吃满
+ *
+ * 主人（owner）：每张图记着它是谁做的 —— 登录后是账号 id，没登录是 'local'。
+ * **按人取用一律走 store.scope(owner)**，那一层把「只看自己的」写进每个方法里；
+ * 根上的 list / get / remove / clear 不过滤主人（给统计、清理和本机命令行用），
+ * 接口里别直接拿它们当「我的列表」。
  */
 'use strict';
 
@@ -13,8 +18,13 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 
+const Rules = require('./auth-rules.js');
+
 const ID_RE = /^[a-z]{2,4}_[a-z0-9_]{4,40}$/i;
 const MAX_RECORDS = 5000;
+
+/** 没登录时的主人：登录后做的图归账号，退出登录再看还是这一桶 */
+const LOCAL_OWNER = Rules.LOCAL_OWNER;
 
 function random4() {
   return Math.random().toString(36).slice(2, 6).padEnd(4, '0');
@@ -127,6 +137,8 @@ function createStore(options) {
     const size = r.size && typeof r.size === 'object' ? r.size : {};
     const record = {
       id,
+      // 主人：谁做的这张图。老记录没有这个字段 → 一律当成本机（local）的
+      owner: Rules.normalizeOwner(r.owner),
       createdAt: Number(r.createdAt) || Date.now(),
       prompt,
       finalPrompt: String(r.finalPrompt || prompt).slice(0, 4000),
@@ -213,16 +225,19 @@ function createStore(options) {
   async function list(query) {
     const q = query || {};
     const all = await readAll();
+    // 给了 owner 就只算这一桶（接口里一律走 scope，见下面的 scope()）
+    const owner = q.owner ? Rules.normalizeOwner(q.owner) : '';
+    const mine = owner ? all.filter((r) => Rules.normalizeOwner(r.owner) === owner) : all;
     const keyword = String(q.q || '').trim().toLowerCase();
     const filtered = keyword
-      ? all.filter((r) =>
+      ? mine.filter((r) =>
           [r.prompt, r.finalPrompt, r.style && r.style.label, r.model]
             .filter(Boolean)
             .join(' ')
             .toLowerCase()
             .includes(keyword)
         )
-      : all;
+      : mine;
     const offset = clampInt(q.offset, 0, MAX_RECORDS, 0);
     const limit = clampInt(q.limit, 1, 200, 50);
     return { items: filtered.slice(offset, offset + limit), total: filtered.length, offset, limit };
@@ -247,16 +262,111 @@ function createStore(options) {
     return removed;
   }
 
-  async function count() {
-    return (await readAll()).length;
+  async function count(query) {
+    const q = query || {};
+    const owner = q.owner ? Rules.normalizeOwner(q.owner) : '';
+    const all = await readAll();
+    return owner ? all.filter((r) => Rules.normalizeOwner(r.owner) === owner).length : all.length;
   }
 
-  /** 页头上那句「N 张 · 总共多大」的出处 */
-  async function stats() {
+  /** 页头上那句「N 张 · 总共多大」的出处（给了 owner 就只算这一桶） */
+  async function stats(owner) {
+    const key = owner ? Rules.normalizeOwner(owner) : '';
     const all = await readAll();
-    const bytes = all.reduce((sum, r) => sum + (Number(r.bytes) || 0), 0);
-    const models = Array.from(new Set(all.map((r) => r.model).filter(Boolean)));
-    return { count: all.length, bytes, models, latestAt: all.length ? all[0].createdAt : 0 };
+    const mine = key ? all.filter((r) => Rules.normalizeOwner(r.owner) === key) : all;
+    const bytes = mine.reduce((sum, r) => sum + (Number(r.bytes) || 0), 0);
+    const models = Array.from(new Set(mine.map((r) => r.model).filter(Boolean)));
+    return { count: mine.length, bytes, models, latestAt: mine.length ? mine[0].createdAt : 0 };
+  }
+
+  /** 每个主人各有几张（登录后那句「本机还有 N 张」要用） */
+  async function owners() {
+    const all = await readAll();
+    const out = {};
+    for (const record of all) {
+      const key = Rules.normalizeOwner(record.owner);
+      out[key] = (out[key] || 0) + 1;
+    }
+    return out;
+  }
+
+  /** 把一条记录的 owner 改写掉（认领本机作品用；只动 owner，别的字节不碰） */
+  async function reassign(id, owner) {
+    const record = await get(id);
+    if (!record) return false;
+    record.owner = Rules.normalizeOwner(owner);
+    await writeFileAtomic(fileOf(record.id), JSON.stringify(record, null, 2));
+    return true;
+  }
+
+  /**
+   * 按主人取用的**唯一入口**。
+   *
+   * 每个方法都只认自己这一桶 —— 这样「跨账号看到 / 删掉别人的图」不是靠每个接口
+   * 记得传 owner，而是根本拿不到。返回值形状与根上的方法一致。
+   */
+  function scope(rawOwner) {
+    const owner = Rules.normalizeOwner(rawOwner);
+    const isMine = (record) => Boolean(record) && Rules.normalizeOwner(record.owner) === owner;
+
+    return {
+      owner,
+
+      async list(query) {
+        return list(Object.assign({}, query, { owner }));
+      },
+
+      async get(id) {
+        const record = await get(id);
+        return isMine(record) ? record : null;
+      },
+
+      /** 新记录的主人以这里为准：客户端带来的 owner 字段一律不听 */
+      async create(input) {
+        return create(Object.assign({}, input, { owner }));
+      },
+
+      async remove(id) {
+        const record = await get(id);
+        if (!isMine(record)) return false;
+        return remove(id);
+      },
+
+      async clear() {
+        const all = await readAll();
+        let removed = 0;
+        for (const record of all.filter(isMine)) {
+          const ok = await remove(record.id).catch(() => false);
+          if (ok) removed += 1;
+        }
+        return removed;
+      },
+
+      async count() {
+        return count({ owner });
+      },
+
+      async stats() {
+        return stats(owner);
+      },
+
+      /**
+       * 把「没登录时做的」那些图认领过来（登录之后那句「本机还有 N 张」点一下就走这里）。
+       * **只在已登录时可用**：owner 是 local 的话认领等于原地打转。
+       * 认领是显式动作、只动 owner 这一桶，不删不改别人的东西。
+       */
+      async claimLocal() {
+        if (owner === LOCAL_OWNER) return { ok: false, claimed: 0, message: '先登录再认领' };
+        const all = await readAll();
+        const locals = all.filter((r) => Rules.normalizeOwner(r.owner) === LOCAL_OWNER);
+        let claimed = 0;
+        for (const record of locals) {
+          const ok = await reassign(record.id, owner).catch(() => false);
+          if (ok) claimed += 1;
+        }
+        return { ok: true, claimed };
+      },
+    };
   }
 
   /** 把落盘的文件名还原成可下载的路径（挡掉 ../ 这类穿越） */
@@ -290,6 +400,9 @@ function createStore(options) {
     clear,
     count,
     stats,
+    owners,
+    reassign,
+    scope,
     readAll,
     resolveImage,
     saveImage,
@@ -359,6 +472,7 @@ function createModelStatusStore(options) {
 
 module.exports = {
   ID_RE,
+  LOCAL_OWNER,
   newId,
   createStore,
   createModelStatusStore,

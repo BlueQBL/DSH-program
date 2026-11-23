@@ -12,6 +12,8 @@
 
   const Api = window.LanShai;
   const Styles = window.LanShaiStyles;
+  // 账号模块是可选的：它挂了也不该把出图带下水（下面所有 Auth.xxx 都先判断）
+  const Auth = window.LanShaiAuth || null;
   if (!Api || !Styles) {
     console.error('styles.js / api.js 没有加载成功，界面无法工作');
     return;
@@ -48,6 +50,8 @@
     activePresetId: '',
     // 上一次由配方填进「画面描述」的那段词：用来判断框里的字是配方填的还是用户自己写的
     presetText: '',
+    // 本机那一桶里还有几张没归属账号（登录后才会有值，抽屉里据此给「认领」入口）
+    localCount: 0,
     // 社区（一页几张按抽屉实际宽度算：能排几列 × 两行，见 communityPageSizeNow()）
     // pageSize 先留 null：第一次量出来之前没有「张数」这个概念
     community: { sort: 'new', items: [], total: 0, page: 1, pageSize: null },
@@ -688,8 +692,11 @@
   }
 
   /**
-   * 历史抽屉里那行说明：只在「说的数字和看到的张数不一样」时出现。
-   * 不说清楚的话，用户会以为图丢了（总 300 张、页面只有最近 200 张这件事得讲明白）。
+   * 历史抽屉里那行说明。三种情况：
+   *   1. 搜索被截断 → 说清「匹配 N 条、只列了前 M 条」；
+   *   2. 历史被截断 → 说清「共 N 张、这里最近 M 张」；
+   *   3. 登录着、而本机那一桶里还有图 → 给一个「认领」按钮（不点就一直是本机的）。
+   * 不说清楚的话，用户会以为图丢了。
    */
   function syncHistoryNote(query, total, shown) {
     const note = $('#history-note');
@@ -697,6 +704,8 @@
     const keyword = query === undefined ? currentHistoryQuery() : query;
     const all = Number(total === undefined ? (state.stats && state.stats.count) || 0 : total) || 0;
     const rows = Number(shown === undefined ? state.records.length : shown) || 0;
+    const localCount = Number(state.localCount) || 0;
+
     if (keyword && all > rows) {
       note.textContent = `匹配 ${all} 张，只列出前 ${rows} 张 —— 把关键词写具体一点`;
       note.hidden = false;
@@ -704,6 +713,11 @@
     }
     if (!keyword && all > rows) {
       note.textContent = `历史共 ${all} 张，这里显示最近 ${rows} 张（更早的用上面搜索）`;
+      note.hidden = false;
+      return;
+    }
+    if (!keyword && localCount > 0) {
+      note.innerHTML = `本机还有 ${localCount} 张没归属账号（没登录时做的）<button class="btn btn--link btn--tiny" type="button" data-claim-local>认领到我的账号</button>`;
       note.hidden = false;
       return;
     }
@@ -718,7 +732,7 @@
 
   /** 有没有浮层开着（分享框 / 看大图 / 历史 / 社区）：开着就别让快捷键去点「曝光」 */
   function anyOverlayOpen() {
-    return ['#share-dialog', '#viewer', '#history-drawer', '#community-drawer'].some((sel) => {
+    return ['#share-dialog', '#viewer', '#history-drawer', '#community-drawer', '#auth-dialog'].some((sel) => {
       const el = $(sel);
       return el && !el.hidden;
     });
@@ -932,6 +946,8 @@
     try {
       const out = await Api.history.list({ limit: HISTORY_LIMIT });
       state.stats = out.stats || { count: out.total, bytes: 0 };
+      // 登录着的时候，服务端还会告诉我们「本机那一桶里还有几张没归属账号」
+      state.localCount = Number(out.localCount) || 0;
       state.records = out.items.slice();
       state.byId = new Map(state.records.map((r) => [r.id, r]));
       // 编号按时间顺序给：PLATE 01 是最早的一张，像印相纸上按顺序排的小样
@@ -953,9 +969,22 @@
   }
 
   async function removeRecord(id) {
-    if (!window.confirm('删掉这张？图片文件也会一起删除。')) return;
+    /*
+     * 删除 = 两件事一起做：从相纸/历史里删掉（图片文件也删）+ 从社区展墙撤下。
+     *
+     * 为什么不禁止「删除已分享的图、只许先撤下」：
+     *   · 那会变成「点删除 → 报错 → 再去社区撤 → 回来再删」三步，多数人只是想删；
+     *   · 留着一条指向已删图片的分享，展墙上就是一个破图，比一起撤下更糟。
+     * 但「一起撤下」必须**说在前面** —— 所以这张正在展墙上时，确认框里把两件事都列出来，
+     * 顺便告诉他「只想撤下、图留着」该点哪里。
+     */
+    const shared = state.sharedRecordIds.has(id);
+    const message = shared
+      ? '这张正挂在社区展墙上。\n\n删掉会一起做两件事：\n· 从相纸和历史里删掉（图片文件也删）\n· 从社区展墙撤下\n\n确认删除？（只想撤下、图继续留着 → 点「取消」，去社区里点「撤下」）'
+      : '删掉这张？图片文件也会一起删除。';
+    if (!window.confirm(message)) return;
     try {
-      await Api.history.remove(id);
+      const out = await Api.history.remove(id);
       state.records = state.records.filter((r) => r.id !== id);
       state.byId.delete(id);
       const frame = $(`.frame[data-id="${id}"]`);
@@ -971,14 +1000,22 @@
       renderHistoryList(currentHistoryQuery());
       if (state.viewer && state.viewer.id === id) closeViewer();
       loadCommunity(state.community.sort);
-      toast('已删除', 'ok');
+      // 服务端会说「顺手撤了几条」；撤过就明说，别让人以为展墙上还留着
+      const unshared = Number(out && out.unshared) || 0;
+      toast(unshared ? `已删除，并从社区展墙撤下了这条分享` : '已删除', 'ok');
     } catch (err) {
       toast(err.message || '删除失败', 'error');
     }
   }
 
   async function clearHistory() {
-    if (!window.confirm('清空全部历史？图片文件也会一起删除，不能撤销。')) return;
+    if (
+      !window.confirm(
+        '清空你的全部历史？\n\n图片文件会一起删除，挂在这些图上的社区分享也会一起撤下，不能撤销。'
+      )
+    ) {
+      return;
+    }
     try {
       const out = await Api.history.clear();
       state.records = [];
@@ -1367,6 +1404,11 @@
       toast('这张没存到本地，分享出去会失效', 'error', 5000);
       return;
     }
+    // 分享的永远是**自己的**作品：历史本来就只看得到自己的，这里再确认一次归属
+    if (record.owner && Auth && Auth.state.owner && record.owner !== Auth.state.owner) {
+      toast('这张不是你做的，分享不了', 'error', 5000);
+      return;
+    }
     state.shareRecord = record;
     $('#share-thumb').src = imageSrc(record);
     const savedAuthor = (() => {
@@ -1376,9 +1418,12 @@
         return '';
       }
     })();
-    $('#share-author').value = savedAuthor;
+    // 登录了就默认用账号名（署名可以改，但「谁挂的」是账号说了算）
+    const accountName = Auth && Auth.state.user ? Auth.state.user.name : '';
+    $('#share-author').value = accountName || savedAuthor;
     $('#share-note').value = '';
     $('#share-hide-prompt').checked = false;
+    setNote('#share-scope', accountName ? `会挂在「${accountName}」名下；只有你能撤下它` : '没登录：会挂在本机名下（只有本机模式能撤）');
     $('#share-dialog').hidden = false;
     $('#share-author').focus();
   }
@@ -1606,7 +1651,12 @@
               ♥ <span>${entry.likes}</span>
             </button>
             <button class="btn btn--tiny btn--ghost" type="button" data-act="remix" ${entry.hidePrompt || !entry.prompt ? 'disabled title="作者没公开提示词"' : ''}>拿来改</button>
-            <button class="btn btn--tiny btn--danger" type="button" data-act="unshare" title="从社区撤下来">撤下</button>
+            ${
+              // 「撤下」只给作者本人：别人的作品在这里根本不是你的，别摆一个点了会报错的按钮
+              entry.mine === false
+                ? ''
+                : '<button class="btn btn--tiny btn--danger" type="button" data-act="unshare" title="从社区撤下来">撤下</button>'
+            }
           </div>
         </div>`;
       list.appendChild(card);
@@ -1776,6 +1826,7 @@
 
     $('#open-history').addEventListener('click', openDrawer);
     $('#history-clear').addEventListener('click', clearHistory);
+    bindAccount();
     $('#history-search').addEventListener(
       'input',
       debounce((event) => renderHistoryList(event.target.value.trim()), 260)
@@ -1856,6 +1907,7 @@
         else if (what === 'drawer') closeDrawer();
         else if (what === 'community') closeCommunity();
         else if (what === 'share') closeShare();
+        else if (what === 'auth' && Auth) Auth.close();
         return;
       }
       const act = event.target.closest('[data-act]');
@@ -1938,6 +1990,96 @@
 
   /* ── 启动 ─────────────────────────────────────────────── */
 
+  /**
+   * 账号：“谁在用”一变，所有按人取的东西都要重取一遍。
+   *
+   * 注意三件事：
+   *   · 正在改的那张图属于上一个人 → 退出 / 换号后必须清掉，不然会拿别人的图当原图；
+   *   · 看大图里的那张、分享框里的那张同理；
+   *   · 相纸、配方、社区、计数全部重取 —— 宁可多一次请求，也不要留下上一个账号的残影。
+   */
+  async function onAccountChanged() {
+    const signedIn = Boolean(Auth && Auth.state.user);
+    exitEditMode();
+    if (state.viewer) closeViewer();
+    if (state.shareRecord) closeShare();
+    state.shareRecord = null;
+    state.sharedRecordIds = new Set();
+    state.records = [];
+    state.byId = new Map();
+    state.plates = new Map();
+    state.nextPlate = 1;
+    state.stats = { count: 0, bytes: 0 };
+    state.localCount = 0;
+    $('#frames').innerHTML = '';
+    updateCounts(state.stats);
+    await loadHistory();
+    loadPresets();
+    loadCommunity(state.community.sort, 1);
+    $('#account-name').textContent = signedIn ? Auth.state.user.name : '登录';
+    renderAccountDialogMode();
+
+    // 登录后如果「本机」那一桶里还有东西，主动说一声 —— 不然相纸突然空了会以为图丢了
+    if (signedIn && state.localCount > 0) {
+      toast(
+        `登录后只看得到自己的作品。本机还有 ${state.localCount} 张没归属账号 —— 在「历史」里点「认领到我的账号」就能收过来`,
+        'ok',
+        9000
+      );
+    }
+  }
+
+  /** 对话框里的按钮：登录了才显示「退出 / 改密码」那一组 */
+  function renderAccountDialogMode() {
+    const signedIn = Boolean(Auth && Auth.state.user);
+    const logoutBtn = $('#auth-logout');
+    const pwForm = $('#auth-password-form');
+    const tabs = $('.auth__tabs');
+    if (logoutBtn) logoutBtn.hidden = !signedIn;
+    if (pwForm) pwForm.hidden = !signedIn;
+    if (tabs) tabs.hidden = signedIn;
+    const who = $('#auth-current');
+    if (who) {
+      who.textContent = signedIn ? `现在是「${Auth.state.user.name}」` : '';
+      who.hidden = !signedIn;
+    }
+  }
+
+  function bindAccount() {
+    if (!Auth) return;
+    Auth.setToast(toast);
+
+    $('#account-chip').addEventListener('click', () => {
+      if (Auth.state.user) {
+        // 登录着：直接打开「账号」面板（退出 / 改密码都在里面）
+        Auth.open('login');
+        renderAccountDialogMode();
+      } else {
+        Auth.open(Auth.state.registerOpen ? 'register' : 'login');
+        renderAccountDialogMode();
+      }
+    });
+
+    $('#auth-tab-login').addEventListener('click', () => Auth.setMode('login'));
+    $('#auth-tab-register').addEventListener('click', () => Auth.setMode('register'));
+    $('#auth-form').addEventListener('submit', (event) => Auth.submit(event));
+    $('#auth-logout').addEventListener('click', () => Auth.logout());
+    $('#auth-change-password').addEventListener('click', () => Auth.changePassword());
+    const recoverForm = $('#auth-recover');
+    if (recoverForm) recoverForm.addEventListener('submit', (event) => Auth.recoverSubmit(event));
+
+    // 「认领本机作品」：抽屉里那行说明上的按钮
+    $('#history-note').addEventListener('click', async (event) => {
+      const btn = event.target.closest('[data-claim-local]');
+      if (!btn) return;
+      btn.disabled = true;
+      btn.textContent = '认领中…';
+      await Auth.claimLocal();
+    });
+
+    Auth.onChange(onAccountChanged);
+  }
+
   async function boot() {
     bindEvents();
     updatePromptCount();
@@ -1972,6 +2114,13 @@
     renderChoosers();
     updateSizeLine();
     syncFinalPrompt();
+
+    // 先问「我是谁」，再去取历史 / 配方 / 社区 —— 顺序反了会先画出上一个账号的东西
+    if (Auth) {
+      await Auth.refresh();
+      renderAccountDialogMode();
+      $('#account-chip').hidden = false;
+    }
 
     await refreshModels(false);
     await loadHistory();

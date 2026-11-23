@@ -153,7 +153,11 @@ function idsUsedInApp() {
     });
     not(/\son[a-z]+\s*=\s*"/i.test(html), '没有 onclick= 这类内联事件');
     const scripts = [...html.matchAll(/<script[^>]*src="([^"]+)"/g)].map((m) => m[1]);
-    eq(scripts, ['/lib/styles.js', '/js/api.js', '/js/app.js'], '三个外链脚本，顺序对（共用模块最先）');
+    eq(
+      scripts,
+      ['/lib/styles.js', '/lib/auth-rules.js', '/js/api.js', '/js/auth.js', '/js/app.js'],
+      '外链脚本顺序对（两个共用模块最先，账号模块在 app 之前）'
+    );
   });
 
   await group('页面不会去猜服务端逻辑（尺寸 / 提示词都以后端返回为准）', () => {
@@ -400,6 +404,77 @@ function idsUsedInApp() {
       true,
       '套配方 / 还原初始 / 拿来改 都会清'
     );
+  });
+
+  await group('账号：入口、对话框、按人隔离的界面表现都接上了', () => {
+    // 页头入口
+    has(html, 'id="account-chip"', '页头有账号小章');
+    has(html, 'id="account-name"', '小章上写着名字');
+    has(html, 'id="account-avatar"', '首字母头像');
+
+    // 对话框要的控件都在
+    ['auth-dialog', 'auth-form', 'auth-name', 'auth-password', 'auth-submit', 'auth-tab-login', 'auth-tab-register', 'auth-logout', 'auth-recovery', 'auth-recovery-code', 'auth-note', 'auth-current'].forEach(
+      (id) => eq(idsInHtml().has(id), true, `#${id} 在 HTML 里`)
+    );
+
+    // 取数层：五条账号接口 + 认领
+    has(apiJs, '/api/auth/me', 'me');
+    has(apiJs, '/api/auth/register', '注册');
+    has(apiJs, '/api/auth/login', '登录');
+    has(apiJs, '/api/auth/logout', '退出');
+    has(apiJs, '/api/auth/password', '改密码');
+    has(apiJs, '/api/history/claim', '认领本机作品');
+
+    // 账号模块：规则用共用那份，成功后要通知界面重取
+    const authJs = read('public/js/auth.js');
+    has(authJs, 'LanShaiAuthRules', '合法性用的是共用规则（前端先挡一道）');
+    has(authJs, 'function refresh(', '能问「我是谁」');
+    has(authJs, 'function onChange(', '能登记「账号变了」的回调');
+    has(authJs, 'Rules.avatarView(', '头像怎么画也问共用规则（颜色按名字算，不存）');
+
+    // 界面侧：只给自己的分享显示「撤下」、认领入口、分享前确认归属
+    has(appJs, 'entry.mine === false', '别人的分享不显示「撤下」');
+    has(appJs, 'data-claim-local', '抽屉里有「认领本机作品」');
+    has(appJs, 'function onAccountChanged(', 'app.js 也接了账号变化');
+    ok(
+      /loadHistory\(\);\s*loadPresets\(\);\s*loadCommunity\(/.test(appJs),
+      '换账号后历史 / 配方 / 社区都重取（不留上一个账号的残影）'
+    );
+    has(appJs, 'Auth.refresh()', '启动时先问「我是谁」再取数据');
+
+    // 服务端：按主人取用的入口只有一个
+    const server = read('server.js');
+    has(server, 'function scopeOf(', '取数据统一走 scopeOf(req)');
+    has(server, 'function ownerOf(', '主人是「登录账号 id 或 local」');
+    has(server, 'function currentUser(', '能认出当前登录的人');
+    ok(
+      (server.match(/scope\.(list|get|create|remove|clear|stats)\(/g) || []).length >= 4,
+      '历史那几条路都走 scope'
+    );
+    has(server, '/api/history/claim', '认领接口');
+  });
+
+  await group('改密码 / 重置密码要有显性成功反馈；删分享过的图要说清后果', () => {
+    // 1. 成功条：一块单独的、能滚进视野的地方，而不是一行小字
+    has(html, 'id="auth-success"', '对话框里有专门的「成功」位置');
+    has(css, '.auth__success', '成功条有样式（和红色错误分开）');
+    const authJs = read('public/js/auth.js');
+    has(authJs, 'function setSuccess(', '有统一的成功提示入口');
+    ok(/state\.done = Boolean\(state\.success\)/.test(authJs), '成功之后主按钮变成「好了」');
+    ok(/if \(state\.done\) \{\s*close\(\);/.test(authJs), '点「好了」只是关闭，不会再提交一次');
+    has(authJs, "btn.textContent = state.done ? '好了'", '按钮文案跟着成功态走');
+    ok(/setSuccess\('密码改好了/.test(authJs), '改密码成功会说出来');
+    // 重置密码不能关掉对话框 —— 新的恢复码只出现一次
+    const recoverBlock = (authJs.match(/async function recoverSubmit[\s\S]*?\n  \}/) || [''])[0];
+    ok(!/await refresh\(\);\s*close\(\);/.test(recoverBlock), '重置成功后不立刻关闭（否则新恢复码看不到）');
+    has(recoverBlock, 'setSuccess(', '重置成功也有显性提示');
+    has(recoverBlock, 'showRecovery(', '并把新恢复码摆出来');
+
+    // 2. 删除已分享的图：删除 + 一起撤下，并且**说在前面**
+    has(appJs, 'const shared = state.sharedRecordIds.has(id)', '删之前先看这张是不是挂着');
+    has(appJs, '从社区展墙撤下', '确认框里写明会一起撤下');
+    has(appJs, '去社区里点「撤下」', '并给出「只想撤下」的那条路');
+    has(appJs, '并从社区展墙撤下了这条分享', '删完的 toast 也说清撤下了');
   });
 
   report('ui');

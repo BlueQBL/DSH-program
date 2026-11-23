@@ -127,5 +127,18 @@
 
     imageUrl: (file) => '/api/images/' + encodeURIComponent(file),
     downloadUrl: (id) => '/api/history/' + encodeURIComponent(id) + '/download',
+
+    /** 账号：登录 / 注册 / 退出 / 改密码 / 找回 */
+    auth: {
+      me: () => request('/api/auth/me'),
+      register: (payload) => postJson('/api/auth/register', payload),
+      login: (payload) => postJson('/api/auth/login', payload),
+      logout: () => postJson('/api/auth/logout', {}),
+      changePassword: (payload) => postJson('/api/auth/password', payload),
+      recover: (payload) => postJson('/api/auth/recover', payload),
+    },
+
+    /** 「把本机那些图认领到我的账号」 */
+    claimLocal: () => postJson('/api/history/claim', {}),
   };
 })(typeof window !== 'undefined' ? window : globalThis);

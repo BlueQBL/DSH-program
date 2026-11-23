@@ -99,11 +99,13 @@ async function withStore(fn) {
       eq(store.list().saved[0].styleId, 'photo', '内容更新了');
     });
 
-    await group('删一个；删不存在的返回 false', async () => {
+    await group('删一个；删不存在的说清楚', async () => {
       const id = store.list().saved[0].id;
-      eq(store.remove(id), true, '删掉了');
+      eq(store.remove(id).ok, true, '删掉了');
       eq(store.list().saved.length, 0, '列表空了');
-      eq(store.remove(id), false, '再删返回 false');
+      const again = store.remove(id);
+      eq(again.ok, false, '再删失败');
+      eq(again.code, 'not_found', '并说清是「不在了」而不是「不是你的」');
     });
 
     await group('存到上限就不让存了', async () => {
@@ -114,6 +116,39 @@ async function withStore(fn) {
       const extra = store.add({ name: '再来一个' });
       eq(extra.ok, false, '超限拒绝');
       has(extra.message, '最多', '说明为什么');
+    });
+
+    await group('归属：自己的配方只有自己看得到，别人的动不了', async () => {
+      // 换一个干净的 store
+      const dir2 = await fsp.mkdtemp(path.join(os.tmpdir(), 'lanshai-presets-own-'));
+      const store2 = Presets.createPresetStore({ file: path.join(dir2, 'presets.json'), log: () => {} });
+      try {
+        const a = store2.add({ name: '我的夜景', styleId: 'cyberpunk' }, 'u_a');
+        eq(a.ok, true, 'A 存了一套');
+        const b = store2.add({ name: '我的夜景', styleId: 'photo' }, 'u_b');
+        eq(b.ok, true, 'B 存同名的一套（不算覆盖别人的）');
+        not(a.preset.id === b.preset.id, '各有各的 id');
+
+        eq(store2.list('u_a').saved.length, 1, 'A 只看得到自己的 1 套');
+        eq(store2.list('u_a').saved[0].styleId, 'cyberpunk', '是 A 那套');
+        eq(store2.list('u_b').saved[0].styleId, 'photo', 'B 看到的是自己的');
+        ok(store2.list('u_a').builtin.length > 0, '内置配方所有人共用');
+
+        // 同名覆盖只在「自己的」里面找
+        const a2 = store2.add({ name: '我的夜景', styleId: 'cinema' }, 'u_a');
+        eq(a2.replaced, true, 'A 覆盖自己的同名配方');
+        eq(store2.list('u_b').saved[0].styleId, 'photo', 'B 的同名配方没被牵连');
+
+        eq(store2.remove(b.preset.id, 'u_a').ok, false, '删别人的配方删不掉');
+        eq(store2.remove(b.preset.id, 'u_a').code, 'not_owner', '原因说清');
+        eq(store2.list('u_b').saved.length, 1, 'B 的还在');
+
+        eq(store2.remove(b.preset.id, 'u_b').ok, true, '删自己的可以');
+        eq(store2.list('u_b').saved.length, 0, 'B 空了，A 不受影响');
+        eq(store2.list('u_a').saved.length, 1, 'A 的还是 1 套');
+      } finally {
+        await fsp.rm(dir2, { recursive: true, force: true }).catch(() => {});
+      }
     });
   });
 

@@ -140,6 +140,81 @@ function fakeImage(store, id) {
       eq(record.notes.length, 6, '备注最多 6 条');
       eq(record.model.length, 80, '模型名截到 80');
     });
+
+    await group('主人：默认是本机，认不出来的一律当本机', async () => {
+      const local = await store.create({ prompt: '没登录时做的' });
+      eq(local.owner, 'local', '没给 owner → local');
+
+      const mine = await store.create({ prompt: '登录后做的', owner: 'u_abc123' });
+      eq(mine.owner, 'u_abc123', '给了 owner 就存下来');
+
+      const weird = await store.create({ prompt: '奇怪的 owner', owner: '../../etc' });
+      eq(weird.owner, 'local', '认不出来的 owner 退回 local（它要进 JSON / 文件名）');
+    });
+
+    await group('scope：每个人只看得到自己那一桶', async () => {
+      await store.clear();
+      const a = store.scope('u_a');
+      const b = store.scope('u_b');
+      const local = store.scope('local');
+
+      const mineA = await a.create({ prompt: 'A 的图', bytes: 10 });
+      const mineB = await b.create({ prompt: 'B 的图', bytes: 20 });
+      const localOne = await local.create({ prompt: '本机的图', bytes: 30 });
+
+      eq((await a.list()).total, 1, 'A 只看到 1 张');
+      eq((await a.list()).items[0].id, mineA.id, '而且是自己的那张');
+      eq((await b.list()).items[0].id, mineB.id, 'B 也只看到自己的');
+      eq((await local.list()).items[0].id, localOne.id, '本机模式看到本机那些');
+
+      eq(await a.get(mineB.id), null, '拿别人的 id 取不到');
+      eq((await a.get(mineA.id)).id, mineA.id, '自己的取得到');
+      eq(await a.remove(mineB.id), false, '删别人的删不掉');
+      eq((await b.count()), 1, 'B 的那张还在');
+
+      eq((await a.stats()).bytes, 10, '统计也只算自己的');
+      eq((await store.count()), 3, '根上的 count 不过滤（给统计 / 清理用）');
+
+      const owners = await store.owners();
+      eq(owners.u_a, 1, '主人名录：A 有 1 张');
+      eq(owners.u_b, 1, 'B 有 1 张');
+      eq(owners.local, 1, '本机 1 张');
+    });
+
+    await group('scope.clear 只清自己的，别人的不动', async () => {
+      await store.clear();
+      const a = store.scope('u_a');
+      const b = store.scope('u_b');
+      await a.create({ prompt: 'A1' });
+      await a.create({ prompt: 'A2' });
+      await b.create({ prompt: 'B1' });
+
+      eq(await a.clear(), 2, 'A 清掉自己那 2 张');
+      eq(await a.count(), 0, 'A 空了');
+      eq(await b.count(), 1, 'B 的一张没少');
+    });
+
+    await group('认领本机作品：只在登录后可用，只动 owner', async () => {
+      await store.clear();
+      await store.create({ prompt: '本机 1', bytes: 111 });
+      await store.create({ prompt: '本机 2', bytes: 222 });
+      const b = store.scope('u_b');
+      await b.create({ prompt: 'B 自己的' });
+
+      const asLocal = await store.scope('local').claimLocal();
+      eq(asLocal.ok, false, '本机模式认领等于原地打转，直接拒');
+
+      const out = await b.claimLocal();
+      eq(out.ok, true, '登录后能认领');
+      eq(out.claimed, 2, '认领了 2 张');
+      eq(await b.count(), 3, '现在 B 名下有 3 张');
+      eq((await store.owners()).local, undefined, '本机那一桶空了');
+
+      const before = await b.list();
+      eq(before.items.every((r) => r.owner === 'u_b'), true, '只改了 owner，别的一个字节没动');
+      const claimed = before.items.find((r) => r.prompt === '本机 1');
+      eq(claimed.bytes, 111, '字节数还是原来的');
+    });
   });
 
   console.log('模型可用性记录');
