@@ -286,67 +286,84 @@
     <!-- ── 账号：登录 / 注册 / 改密码 / 找回 ──────────────── -->
     <div id="auth-dialog" class="dialog" role="dialog" aria-modal="true" aria-labelledby="auth-title" hidden>
       <div class="dialog__scrim" data-close="auth"></div>
-      <form id="auth-form" class="dialog__panel">
+      <div class="dialog__panel">
         <p class="eyebrow mono">ACCOUNT / 06</p>
         <h2 id="auth-title" class="dialog__title">登录</h2>
-        <p id="auth-current" class="note auth__current" hidden></p>
         <p id="auth-hint" class="note auth__hint"></p>
         <p id="auth-error-line" class="note note--error" hidden></p>
 
-        <div class="segmented auth__tabs" role="group" aria-label="登录还是注册">
-          <button id="auth-tab-login" class="seg" type="button" aria-pressed="true">登录</button>
-          <button id="auth-tab-register" class="seg" type="button" aria-pressed="false">注册</button>
-        </div>
-
-        <label class="field__label" for="auth-name">名字</label>
-        <input id="auth-name" class="input" type="text" autocomplete="username" maxlength="20" placeholder="中文、字母、数字、下划线" />
-        <label class="field__label" for="auth-password">密码</label>
-        <input id="auth-password" class="input" type="password" autocomplete="current-password" maxlength="200" placeholder="至少 8 位" />
-        <label class="check">
-          <input id="auth-remember" type="checkbox" checked />
-          <span>记住我（30 天）</span>
-        </label>
-
+        <!-- 成功 / 失败：两种状态共用（成功条要显眼，别让它跟在字段后面被挤出去） -->
         <p id="auth-success" class="auth__success" role="status" hidden></p>
         <p id="auth-note" class="note" hidden></p>
 
-        <div class="dialog__actions">
-          <button id="auth-submit" class="btn btn--primary btn--small" type="submit">登录</button>
-          <button id="auth-logout" class="btn btn--quiet btn--small" type="button" hidden>退出登录</button>
-          <button class="btn btn--quiet btn--small" type="button" data-close="auth">关闭</button>
+        <!-- ── 没登录：登录 / 注册 ─────────────────────────── -->
+        <div id="auth-signed-out" class="auth__block">
+          <div class="segmented auth__tabs" role="group" aria-label="登录还是注册">
+            <button id="auth-tab-login" class="seg" type="button" aria-pressed="true">登录</button>
+            <button id="auth-tab-register" class="seg" type="button" aria-pressed="false">注册</button>
+          </div>
+
+          <form id="auth-form" class="auth__stack">
+            <label class="field__label" for="auth-name">名字</label>
+            <input id="auth-name" class="input" type="text" autocomplete="username" maxlength="20" placeholder="中文、字母、数字、下划线" />
+            <label class="field__label" for="auth-password">密码</label>
+            <input id="auth-password" class="input" type="password" autocomplete="current-password" maxlength="200" placeholder="至少 8 位" />
+            <label class="check">
+              <input id="auth-remember" type="checkbox" checked />
+              <span>记住我（30 天）</span>
+            </label>
+            <div class="dialog__actions">
+              <button id="auth-submit" class="btn btn--primary btn--small" type="submit">登录</button>
+              <button class="btn btn--quiet btn--small" type="button" data-close="auth">关闭</button>
+            </div>
+          </form>
+
+          <details id="auth-recover-form" class="auth__more">
+            <summary class="final__summary">忘了密码？用恢复码重置</summary>
+            <form id="auth-recover" class="auth__stack">
+              <label class="field__label" for="auth-recover-name">名字</label>
+              <input id="auth-recover-name" class="input" type="text" autocomplete="username" />
+              <label class="field__label" for="auth-recover-code">恢复码</label>
+              <input id="auth-recover-code" class="input mono" type="text" placeholder="ABCD-EFGH-JKMN" />
+              <label class="field__label" for="auth-recover-password">新密码</label>
+              <input id="auth-recover-password" class="input" type="password" autocomplete="new-password" />
+              <div class="dialog__actions">
+                <button id="auth-recover-submit" class="btn btn--quiet btn--small" type="submit">重置密码</button>
+              </div>
+            </form>
+          </details>
         </div>
 
-        <!-- 恢复码：只在注册/找回这一次出现 -->
+        <!-- ── 登录了：账号信息 + 退出 + 改密码 ─────────────── -->
+        <div id="auth-signed-in" class="auth__block" hidden>
+          <p id="auth-current" class="auth__who"></p>
+          <div class="dialog__actions">
+            <button id="auth-logout" class="btn btn--quiet btn--small" type="button">退出登录</button>
+            <button class="btn btn--quiet btn--small" type="button" data-close="auth">关闭</button>
+          </div>
+          <details id="auth-password-form" class="auth__more">
+            <summary class="final__summary">改密码</summary>
+            <!-- id 必须和登录框那个 #auth-password 输入框区分开：querySelector 只认第一个，
+                 重名会让「打开对话框」这一步在 reset() 上抛错、整个弹窗打不开 -->
+            <form id="auth-change-form" class="auth__stack">
+              <label class="field__label" for="auth-old-password">原密码</label>
+              <input id="auth-old-password" class="input" type="password" autocomplete="current-password" />
+              <label class="field__label" for="auth-new-password">新密码</label>
+              <input id="auth-new-password" class="input" type="password" autocomplete="new-password" />
+              <div class="dialog__actions">
+                <button id="auth-change-password" class="btn btn--quiet btn--small" type="submit">改密码</button>
+              </div>
+            </form>
+          </details>
+        </div>
+
+        <!-- 恢复码：只在注册 / 找回这一次出现 -->
         <div id="auth-recovery" class="auth__recovery" hidden>
           <p class="field__label">这是你的恢复码 —— 抄下来收好</p>
           <p id="auth-recovery-code" class="mono auth__code"></p>
           <p class="note">忘了密码时，用它 + 新密码就能自助重置。它只在服务端存哈希，所以关掉这个提示之后就取不回来了。</p>
         </div>
-
-        <!-- 改密码（登录后才有用） -->
-        <details id="auth-password-form" class="auth__more">
-          <summary class="final__summary">改密码</summary>
-          <label class="field__label" for="auth-old-password">原密码</label>
-          <input id="auth-old-password" class="input" type="password" autocomplete="current-password" />
-          <label class="field__label" for="auth-new-password">新密码</label>
-          <input id="auth-new-password" class="input" type="password" autocomplete="new-password" />
-          <button id="auth-change-password" class="btn btn--quiet btn--small" type="button">改密码</button>
-        </details>
-
-        <!-- 找回密码 -->
-        <details id="auth-recover-form" class="auth__more">
-          <summary class="final__summary">忘了密码？用恢复码重置</summary>
-          <form id="auth-recover" class="auth__recover">
-            <label class="field__label" for="auth-recover-name">名字</label>
-            <input id="auth-recover-name" class="input" type="text" autocomplete="username" />
-            <label class="field__label" for="auth-recover-code">恢复码</label>
-            <input id="auth-recover-code" class="input mono" type="text" placeholder="ABCD-EFGH-JKMN" />
-            <label class="field__label" for="auth-recover-password">新密码</label>
-            <input id="auth-recover-password" class="input" type="password" autocomplete="new-password" />
-            <button id="auth-recover-submit" class="btn btn--quiet btn--small" type="submit">重置密码</button>
-          </form>
-        </details>
-      </form>
+      </div>
     </div>
 
     <!-- ── 看大图（带放大） ───────────────────────────────── -->

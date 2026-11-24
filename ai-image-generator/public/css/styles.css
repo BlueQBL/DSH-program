@@ -1553,6 +1553,59 @@ body.drawer-resizing {
   margin: 2px 0 4px;
 }
 
+/* 登录/注册 与「我的账号」是两块互斥的视图，只显示其中一块 */
+.auth__block[hidden] {
+  display: none;
+}
+
+/* 对话框里每个 form 各自竖排 */
+.auth__stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+}
+
+/* 「我的账号」：首字母头像 + 名字 + 注册时间 */
+.auth__who {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: rgba(42, 111, 151, 0.06);
+}
+
+.auth__who[hidden] {
+  display: none;
+}
+
+.auth__who-avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-size: 0.9rem;
+  flex: 0 0 auto;
+}
+
+.auth__who-name {
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: var(--p700);
+}
+
+.auth__who-meta {
+  font-size: 0.66rem;
+  color: var(--ink-3);
+  margin-left: auto;
+}
+
 /* 恢复码：这是要抄走的东西，用等宽 + 大字 + 相纸底色摆出来 */
 .auth__recovery {
   margin-top: 10px;

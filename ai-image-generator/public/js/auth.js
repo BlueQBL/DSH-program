@@ -67,6 +67,7 @@
       state.authError = err.message || '';
     }
     renderChip();
+    renderMode();
     return state;
   }
 
@@ -122,9 +123,96 @@
     else btn.textContent = state.mode === 'register' ? '注册并登录' : '登录';
   }
 
-  /** 切换「登录 / 注册」：成功态、错误态都清掉 */
+  /** 小工具：把用户输入塞进 innerHTML 之前先转义 */
+  function esc(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  /** 名字 / 密码 / 恢复码这些输入框全部清空（切 tab、换账号时用） */
+  function clearFields() {
+    ['#auth-name', '#auth-password', '#auth-old-password', '#auth-new-password'].forEach((sel) => {
+      const el = $(sel);
+      if (el) el.value = '';
+    });
+  }
+
+  /**
+   * 把「现在该是哪一个视图」画出来 —— 这个文件里**只有这一处**决定显示什么。
+   *
+   * 三种视图，互斥：
+   *   · 没登录 + 登录    → 名字 / 密码 / 记住我 / 登录按钮
+   *   · 没登录 + 注册    → 同样的字段，但按钮是「注册并登录」
+   *   · 已登录           → 账号信息 + 退出登录 + 改密码（**不显示登录框**）
+   * 之前这三种混在一起、靠逐个 hidden 控制，才会出现「登录了还看到登录框」。
+   */
+  function renderMode() {
+    const signedIn = Boolean(state.user);
+    const outBlock = $('#auth-signed-out');
+    const inBlock = $('#auth-signed-in');
+    if (outBlock) outBlock.hidden = signedIn;
+    if (inBlock) inBlock.hidden = !signedIn;
+
+    const isRegister = !signedIn && state.mode === 'register';
+    const title = $('#auth-title');
+    if (title) title.textContent = signedIn ? '我的账号' : isRegister ? '注册一个账号' : '登录';
+
+    const hint = $('#auth-hint');
+    if (hint) {
+      hint.textContent = signedIn
+        ? '作品、配方、社区分享都按账号分开：你只看得到自己的，别人也看不到你的。'
+        : isRegister
+          ? '注册会直接登录。密码至少 8 位；服务端只存哈希，忘了密码要用这里给的恢复码。'
+          : '不登录也能用（作品记在「本机」）。没有账号就点上面的「注册」。';
+    }
+
+    const loginTab = $('#auth-tab-login');
+    const registerTab = $('#auth-tab-register');
+    if (loginTab) loginTab.setAttribute('aria-pressed', String(!isRegister));
+    if (registerTab) {
+      registerTab.setAttribute('aria-pressed', String(isRegister));
+      registerTab.disabled = !state.registerOpen;
+      registerTab.title = state.registerOpen ? '' : '这台服务关了注册（AIG_ALLOW_REGISTER=0）';
+    }
+
+    const who = $('#auth-current');
+    if (who) {
+      if (signedIn) {
+        const view = Rules.avatarView(state.user);
+        const since = String(state.user.createdAt || '').slice(0, 10);
+        who.innerHTML =
+          `<span class="auth__who-avatar" style="background:${esc(view.color)}">${esc(view.text)}</span>` +
+          `<span class="auth__who-name">${esc(state.user.name)}</span>` +
+          (since ? `<span class="auth__who-meta mono">注册于 ${esc(since)}</span>` : '');
+        who.hidden = false;
+      } else {
+        who.textContent = '';
+        who.hidden = true;
+      }
+    }
+
+    setBusy(state.busy);
+  }
+
+  /** 收起恢复码那块，并把里面的码清掉（不然下次打开会露出上一把旧码） */
+  function hideRecovery() {
+    const box = $('#auth-recovery');
+    const slot = $('#auth-recovery-code');
+    if (box) box.hidden = true;
+    if (slot) slot.textContent = '';
+  }
+
+  /**
+   * 切换「登录 / 注册」。
+   * **换 tab 就清空输入**：登录时输了一半的名字密码被带到注册框里，
+   * 看着像是「注册要填刚才登录的账号」，实际上只是上一次残留。
+   */
   function setMode(mode) {
-    state.mode = mode === 'register' ? 'register' : 'login';
+    if (state.user) return; // 已登录没有「登录 / 注册」的切换
+    state.mode = mode === 'register' && state.registerOpen ? 'register' : 'login';
     state.success = '';
     state.done = false;
     const success = $('#auth-success');
@@ -132,45 +220,53 @@
       success.hidden = true;
       success.textContent = '';
     }
-    const isRegister = state.mode === 'register';
-    const registerBtn = $('#auth-tab-register');
-    const loginBtn = $('#auth-tab-login');
-    if (registerBtn) {
-      registerBtn.setAttribute('aria-pressed', String(isRegister));
-      registerBtn.disabled = !state.registerOpen;
-      registerBtn.title = state.registerOpen ? '' : '这台服务关了注册';
-    }
-    if (loginBtn) loginBtn.setAttribute('aria-pressed', String(!isRegister));
-    const hint = $('#auth-hint');
-    if (hint) {
-      hint.textContent = isRegister
-        ? '注册会直接登录。密码至少 8 位；服务端只存哈希，忘了密码要用这里给的恢复码。'
-        : '不登录也能用：作品记在「本机」。登录之后只看得到自己的作品。';
-    }
-    const recovery = $('#auth-recovery');
-    if (recovery) recovery.hidden = true;
+    hideRecovery();
+    clearFields();
     setNote('');
-    setBusy(false);
-    const title = $('#auth-title');
-    if (title) title.textContent = isRegister ? '注册一个账号' : '登录';
+    renderMode();
   }
 
+  /**
+   * 打开对话框。
+   * @param {string} [mode] 'login' | 'register' | 'account'；
+   *   不传就是「没登录 → 登录，已登录 → 账号面板」。
+   *   注意默认是**登录**（不是注册）：先有账号的人远比第一次来的人多。
+   */
   function open(mode) {
     const dialog = $('#auth-dialog');
     if (!dialog) return;
-    if (!state.registerOpen && mode === 'register') mode = 'login';
-    setMode(mode || (state.user ? 'login' : 'register'));
+    const signedIn = Boolean(state.user);
+    if (signedIn) {
+      state.mode = 'login';
+    } else {
+      state.mode = mode === 'register' && state.registerOpen ? 'register' : 'login';
+    }
+    state.success = '';
+    state.done = false;
+    const success = $('#auth-success');
+    if (success) {
+      success.hidden = true;
+      success.textContent = '';
+    }
+    hideRecovery();
+    clearFields();
+    setNote('');
+    const recoverForm = $('#auth-recover');
+    if (recoverForm) recoverForm.reset();
+    const pwForm = $('#auth-change-form');
+    if (pwForm) pwForm.reset();
+
     const error = $('#auth-error-line');
     if (error) {
       error.textContent = state.authError || '';
       error.hidden = !state.authError;
     }
-    const pw = $('#auth-password');
-    const nameInput = $('#auth-name');
-    if (nameInput) nameInput.value = '';
-    if (pw) pw.value = '';
+
+    renderMode();
     dialog.hidden = false;
-    if (nameInput) nameInput.focus();
+    // 焦点落在「下一个该操作的地方」：已登录是退出按钮，没登录是名字输入框
+    const target = signedIn ? $('#auth-logout') : $('#auth-name');
+    if (target) target.focus();
   }
 
   function close() {
@@ -205,22 +301,29 @@
     setBusy(true, state.mode === 'register' ? '注册中…' : '登录中…');
     setNote('');
     try {
-      const out =
-        state.mode === 'register'
-          ? await Api.auth.register({ name, password, remember })
-          : await Api.auth.login({ name, password, remember });
+      const wasRegister = state.mode === 'register';
+      const out = wasRegister
+        ? await Api.auth.register({ name, password, remember })
+        : await Api.auth.login({ name, password, remember });
       await refresh();
-      close();
-      state.toast(
-        state.mode === 'register' ? `注册好了，已用「${out.user.name}」登录` : `已登录：${out.user.name}`,
-        'ok',
-        5000
-      );
-      // 恢复码只在注册这一次出现：把它显示出来，让用户抄走
-      if (out.recoveryCode) showRecovery(out.recoveryCode);
+      clearFields();
+      if (wasRegister) {
+        /*
+         * 注册成功**不关对话框**：恢复码只在这一次出现，关掉就再也看不到了
+         * （之前这里先 close() 再显示恢复码，等于让人永远看不到那把钥匙 —— 已修）。
+         * 现在界面直接切到「我的账号」，成功条 + 恢复码都摆在那儿。
+         */
+        setSuccess(`注册好了，已用「${out.user.name}」登录。下面这把恢复码请抄走 —— 忘了密码要靠它。`);
+        if (out.recoveryCode) showRecovery(out.recoveryCode);
+        state.toast(`注册好了，已用「${out.user.name}」登录`, 'ok', 5000);
+      } else {
+        close();
+        state.toast(`已登录：${out.user.name}`, 'ok', 5000);
+      }
       emit();
     } catch (err) {
       setNote(err.message || '没成功，再试一次', 'error');
+      setBusy(false);
     } finally {
       setBusy(false);
     }
@@ -242,6 +345,22 @@
     try {
       await Api.auth.logout();
       await refresh();
+      /*
+       * 退出之后必须把「上一步成功」的痕迹清掉：
+       * 否则在同一个弹窗里（比如刚注册完、按钮已经是「好了」）接着退出，
+       * 登录框的主按钮还停在「好了」——点它只会关闭，根本不会登录。
+       */
+      state.success = '';
+      state.done = false;
+      const success = $('#auth-success');
+      if (success) {
+        success.hidden = true;
+        success.textContent = '';
+      }
+      hideRecovery();
+      clearFields();
+      setNote('');
+      renderMode();
       close();
       state.toast('已退出，回到「本机」模式（本机那些图还在）', 'ok', 4200);
       emit();
@@ -293,8 +412,11 @@
     try {
       await Api.auth.changePassword({ oldPassword, newPassword });
       await refresh();
-      const box = $('#auth-password-form');
-      if (box) box.reset();
+      // 注意重置的是 #auth-change-form 这个真 <form>（以前对 <details> 调 .reset() 会抛异常，
+      // 结果密码改成功了却落进 catch、提示「改不了」—— 已修；id 也不能和登录框的
+      // #auth-password 输入框重名，重名会让弹窗直接打不开）
+      const form = $('#auth-change-form');
+      if (form && typeof form.reset === 'function') form.reset();
       setSuccess('密码改好了。别处开着的页面已经失效，这台设备已自动续上。');
       state.toast('密码已改好', 'ok', 5000);
     } catch (err) {
@@ -360,6 +482,7 @@
     claimLocal,
     showRecovery,
     renderChip,
+    renderMode,
     /** 让 app.js 把自己的 toast 接进来 */
     setToast(fn) {
       if (typeof fn === 'function') state.toast = fn;

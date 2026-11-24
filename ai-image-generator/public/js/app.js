@@ -1947,6 +1947,10 @@
 
     document.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') {
+        if (Auth && Auth.isOpen()) {
+          Auth.close();
+          return;
+        }
         if (!$('#share-dialog').hidden) {
           closeShare();
           return;
@@ -2029,20 +2033,13 @@
     }
   }
 
-  /** 对话框里的按钮：登录了才显示「退出 / 改密码」那一组 */
+  /**
+   * 对话框「该显示哪个视图」由 auth.js 一处决定（登录框 / 注册框 / 账号面板互斥）。
+   * 这里只留一个转发，别在 app.js 再抄一套 hidden 逻辑 —— 两处各控一次，
+   * 迟早出现「登录了还摆着登录框」这种状态。
+   */
   function renderAccountDialogMode() {
-    const signedIn = Boolean(Auth && Auth.state.user);
-    const logoutBtn = $('#auth-logout');
-    const pwForm = $('#auth-password-form');
-    const tabs = $('.auth__tabs');
-    if (logoutBtn) logoutBtn.hidden = !signedIn;
-    if (pwForm) pwForm.hidden = !signedIn;
-    if (tabs) tabs.hidden = signedIn;
-    const who = $('#auth-current');
-    if (who) {
-      who.textContent = signedIn ? `现在是「${Auth.state.user.name}」` : '';
-      who.hidden = !signedIn;
-    }
+    if (Auth && typeof Auth.renderMode === 'function') Auth.renderMode();
   }
 
   function bindAccount() {
@@ -2050,21 +2047,22 @@
     Auth.setToast(toast);
 
     $('#account-chip').addEventListener('click', () => {
-      if (Auth.state.user) {
-        // 登录着：直接打开「账号」面板（退出 / 改密码都在里面）
-        Auth.open('login');
-        renderAccountDialogMode();
-      } else {
-        Auth.open(Auth.state.registerOpen ? 'register' : 'login');
-        renderAccountDialogMode();
-      }
+      // 没登录 → 打开登录框（默认「登录」，注册要点一下 tab）；已登录 → 账号面板
+      Auth.open(Auth.state.user ? 'account' : 'login');
     });
 
     $('#auth-tab-login').addEventListener('click', () => Auth.setMode('login'));
     $('#auth-tab-register').addEventListener('click', () => Auth.setMode('register'));
     $('#auth-form').addEventListener('submit', (event) => Auth.submit(event));
     $('#auth-logout').addEventListener('click', () => Auth.logout());
-    $('#auth-change-password').addEventListener('click', () => Auth.changePassword());
+    // 改密码是独立的 <form>：回车也能提交，且 reset() 能用
+    const pwForm = $('#auth-change-form');
+    if (pwForm) {
+      pwForm.addEventListener('submit', (event) => {
+        event.preventDefault();
+        Auth.changePassword();
+      });
+    }
     const recoverForm = $('#auth-recover');
     if (recoverForm) recoverForm.addEventListener('submit', (event) => Auth.recoverSubmit(event));
 

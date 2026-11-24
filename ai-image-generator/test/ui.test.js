@@ -46,6 +46,23 @@ function idsUsedInApp() {
     ok(idsUsedInApp().size > 20, `确实在用一批 id（${idsUsedInApp().size} 个）`);
   });
 
+  /*
+   * ★ 每个 id 只能出现一次。
+   * 重复 id 是**最阴的一类「点了没反应」**：querySelector 只返回文档里第一个，
+   * 代码以为拿到的是 A（比如改密码的 <form>），实际拿到的是 B（登录框的 <input>），
+   * 于是调 .reset() 抛 TypeError，异常又恰好发生在「把弹窗显示出来」这行之前 ——
+   * 页面不报错给人看，只有一个永远打不开的按钮。
+   */
+  await group('HTML 里没有重复 id，JS 引用的 id 全部唯一', () => {
+    const counts = new Map();
+    for (const m of html.matchAll(/\bid="([^"]+)"/g)) counts.set(m[1], (counts.get(m[1]) || 0) + 1);
+    const dup = [...counts].filter(([, n]) => n > 1).map(([id, n]) => `#${id}×${n}`);
+    eq(dup, [], '整份 HTML 没有重名 id');
+    const jsIds = new Set([...idsUsedInApp(), ...[...read('public/js/auth.js').matchAll(/\$\('#([A-Za-z0-9_-]+)'\)/g)].map((m) => m[1])]);
+    const dupUsed = [...jsIds].filter((id) => (counts.get(id) || 0) > 1);
+    eq(dupUsed, [], 'JS 点名要用的 id 更是一个都不能重名');
+  });
+
   await group('HTML 里几个关键的控件都在', () => {
     const ids = idsInHtml();
     ['prompt', 'optimize', 'generate', 'model-select', 'verify-model', 'ratio-group', 'style-group', 'quality-group', 'frames', 'empty', 'history-drawer', 'history-list', 'viewer', 'toast'].forEach(
@@ -416,6 +433,29 @@ function idsUsedInApp() {
     ['auth-dialog', 'auth-form', 'auth-name', 'auth-password', 'auth-submit', 'auth-tab-login', 'auth-tab-register', 'auth-logout', 'auth-recovery', 'auth-recovery-code', 'auth-note', 'auth-current'].forEach(
       (id) => eq(idsInHtml().has(id), true, `#${id} 在 HTML 里`)
     );
+
+    /*
+     * 两种视图必须**分成两块**：登录框和「我的账号」混在一起、靠逐个 hidden 控制，
+     * 才会出现「已经登录了还摆着登录框、还能再登一次」这种状态。
+     */
+    ['auth-signed-out', 'auth-signed-in', 'auth-password-form'].forEach((id) =>
+      eq(idsInHtml().has(id), true, `#${id} 在 HTML 里`)
+    );
+    has(html, 'id="auth-signed-in" class="auth__block" hidden', '账号面板默认藏着');
+    /*
+     * 改密码必须是**独立且唯一**的 form：它以前和登录框的 #auth-password 输入框撞了 id，
+     * querySelector 只返回文档里第一个（那个 input），于是 dialog.hidden=false 之前就抛
+     * TypeError —— 用户看到的正是「点头像没任何反应」。
+     */
+    has(html, '<form id="auth-change-form"', '改密码是独立的 form（能 reset、回车能提交）');
+    has(appJs, "const pwForm = $('#auth-change-form')", 'app.js 接的是改密码那个 form');
+    has(read('public/js/auth.js'), "'#auth-change-form'", 'auth.js 重置的也是改密码那个 form');
+    has(appJs, "pwForm.addEventListener('submit'", '改密码的回车走 form submit');
+    // 「该显示哪一块」只在一处决定
+    const authModule = read('public/js/auth.js');
+    has(authModule, 'function renderMode(', 'auth.js 里有一处统一的视图切换');
+    has(authModule, "outBlock.hidden = signedIn", '登录了就把登录框藏起来');
+    has(authModule, "inBlock.hidden = !signedIn", '没登录就把账号面板藏起来');
 
     // 取数层：五条账号接口 + 认领
     has(apiJs, '/api/auth/me', 'me');
