@@ -1,0 +1,21 @@
+# 启动脚本的换行必须是「对的那一种」，否则在对应系统上直接跑不起来。
+# 这一条靠 .gitattributes 兜住 —— 比靠每个人的编辑器设置可靠。
+#
+#   .command / .sh  → LF。CRLF 会让 macOS / Linux 读出 /bin/bash\r，
+#                     报 bad interpreter: /bin/bash^M，双击直接闪退。
+#   .cmd / .bat     → CRLF。Windows 的原生写法，cmd.exe 最认这个；
+#                     （LF 在这儿实测也能跑，但不要赌别人的环境）
+
+*.command text eol=lf
+*.sh      text eol=lf
+*.bash    text eol=lf
+
+*.cmd     text eol=crlf
+*.bat     text eol=crlf
+
+# 其余文本统一按本仓库的习惯：提交时存 LF，检出随平台
+*.js      text eol=lf
+*.json    text eol=lf
+*.md      text eol=lf
+*.css     text eol=lf
+*.html    text eol=lf

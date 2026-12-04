@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>朱卷 · 考试模拟台</title>
+<meta name="description" content="上传自己的题库，按题型练习、模拟考试、错题针对重练。支持 xlsx / docx / csv / txt / json 与粘贴导入。">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+
+<header class="topbar">
+  <a class="brand" href="#/">
+    <span class="brand-seal" aria-hidden="true">卷</span>
+    <span class="brand-text">
+      <strong>朱卷</strong>
+      <em>考试模拟台</em>
+    </span>
+  </a>
+
+  <nav class="topnav" aria-label="主导航">
+    <a href="#/" data-nav="home">首页</a>
+    <a href="#/banks" data-nav="banks">我的题库</a>
+    <a href="#/upload" data-nav="upload">上传题库</a>
+    <a href="#/recent/exam" data-nav="exam">模拟考试</a>
+    <a href="#/recent/wrong" data-nav="wrong">错题本</a>
+  </nav>
+
+  <div class="topbar-right">
+    <label class="global-search">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M13 13l4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      <input id="global-search" type="search" placeholder="搜题库 / 搜题干预览" autocomplete="off">
+    </label>
+    <span id="auth-slot" aria-live="polite"></span>
+    <a class="btn btn-primary btn-sm" href="#/upload">上传题库</a>
+  </div>
+</header>
+
+<div class="shell">
+  <aside class="rail" id="rail" aria-label="功能导航">
+    <div class="rail-group">
+      <a class="rail-item" href="#/" data-nav="home"><span class="rail-ico">◈</span>首页</a>
+    </div>
+    <div class="rail-group">
+      <p class="rail-title">题库</p>
+      <a class="rail-item" href="#/banks" data-nav="banks"><span class="rail-ico">▤</span>我的题库</a>
+      <a class="rail-item" href="#/upload" data-nav="upload"><span class="rail-ico">⊕</span>上传题库</a>
+      <a class="rail-item" href="#/recent/manage" data-nav="manage"><span class="rail-ico">✎</span>试题管理</a>
+    </div>
+    <div class="rail-group">
+      <p class="rail-title">练习</p>
+      <a class="rail-item" href="#/recent/wrong" data-nav="wrong"><span class="rail-ico">✗</span>错题本</a>
+      <a class="rail-item" href="#/recent/favorite" data-nav="favorite"><span class="rail-ico">★</span>我的收藏</a>
+      <a class="rail-item" href="#/recent/history" data-nav="history"><span class="rail-ico">▦</span>练习记录</a>
+    </div>
+    <div class="rail-group rail-foot">
+      <a class="rail-item" href="#/about" data-nav="about"><span class="rail-ico">?</span>关于与格式说明</a>
+    </div>
+  </aside>
+
+  <main class="main" id="main" tabindex="-1">
+    <div class="loading">正在打开卷子…</div>
+  </main>
+</div>
+
+<div class="toast-host" id="toast-host" aria-live="polite" aria-atomic="true"></div>
+<div class="modal-host" id="modal-host" hidden></div>
+
+<script src="/js/api.js"></script>
+<script src="/js/judge.js"></script>
+<script src="/lib/auth-rules.js"></script>
+<script src="/js/ui.js"></script>
+<script src="/js/auth.js"></script>
+<script src="/js/view-home.js"></script>
+<script src="/js/view-banks.js"></script>
+<script src="/js/view-bank.js"></script>
+<script src="/js/view-upload.js"></script>
+<script src="/js/view-practice.js"></script>
+<script src="/js/view-exam.js"></script>
+<script src="/js/view-wrong.js"></script>
+<script src="/js/view-manage.js"></script>
+<script src="/js/view-about.js"></script>
+<script src="/js/app.js"></script>
+</body>
+</html>

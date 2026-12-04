@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="朱卷">
+  <rect width="64" height="64" rx="14" fill="#d8382c"/>
+  <rect x="6" y="6" width="52" height="52" rx="10" fill="none" stroke="rgba(255,255,255,.55)" stroke-width="1.6"/>
+  <path d="M20 20h24v4H20zM20 30h24v4H20zM20 40h14v4H20z" fill="#fff" opacity=".92"/>
+  <path d="M40 40l3 3 6-7" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

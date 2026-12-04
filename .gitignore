@@ -37,6 +37,9 @@ out/
 .cache/
 .turbo/
 
+# DOM 集成测试用的 jsdom（装在仓库根，不进项目自身依赖）
+.domtest/
+
 
 # =========================
 # IDE
@@ -93,3 +96,27 @@ data/
 
 # 变异测试的临时文件（会临时改写 app.js 再还原）
 .tmp-mutations/
+
+
+# =========================
+# exam-sim（朱卷 · 考试模拟台）的数据与临时产物
+# =========================
+# 原来写在 exam-sim/.gitignore 里，现在统一收到仓库根管理。
+# 每条都带 exam-sim/ 前缀：这些名字很通用（data-storetest / .uitest-data），
+# 不加前缀就等于替以后所有子项目做主了。
+# 注意 .gitignore 没有「行尾注释」—— # 后面跟在同一行上会被当成路径的一部分。
+
+# 运行时数据（题库 + 进度 + 账号）
+exam-sim/data/
+# 各测试文件自己的一次性数据目录，跑完会删；崩掉时可能留下
+exam-sim/data-uitest/
+exam-sim/data-servertest/
+exam-sim/data-storetest/
+exam-sim/data-authtest/
+exam-sim/.uitest-data/
+exam-sim/.uidbg-data/
+exam-sim/ui.log
+exam-sim/ui.err.log
+
+# 注：exam-sim 原来还写了 .screens/ 和 *.log 两条，仓库根已经覆盖
+# （上面「截图与版面自检产物」的 **/.screens/ 和「日志」的 *.log），不再重复。

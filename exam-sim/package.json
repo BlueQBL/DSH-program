@@ -1,0 +1,34 @@
+{
+  "name": "exam-sim",
+  "version": "1.0.0",
+  "private": true,
+  "description": "朱卷 · 考试模拟台：上传自己的题库（xlsx / csv / txt / json / docx / 粘贴文本）→ 顺序·随机·章节·题型练习、模拟考试组卷判分、错题本与针对练习（零依赖 Node + 原生前端）",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "launch": "node scripts/launch.js",
+    "test": "node test/run-tests.js",
+    "test:parse": "node test/parse.test.js",
+    "test:grade": "node test/grade.test.js",
+    "test:exam": "node test/exam.test.js",
+    "test:store": "node test/store.test.js",
+    "test:auth": "node test/auth.test.js",
+    "test:server": "node test/server.test.js",
+    "test:launch": "node test/launch.test.js",
+    "test:ui": "node test/ui.test.js",
+    "shot": "node scripts/capture.js"
+  },
+  "engines": {
+    "node": ">=18.17"
+  },
+  "keywords": [
+    "exam",
+    "quiz",
+    "question-bank",
+    "practice",
+    "xlsx",
+    "zero-dependency"
+  ],
+  "license": "MIT"
+}
