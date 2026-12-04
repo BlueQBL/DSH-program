@@ -569,6 +569,27 @@
     return /\/practice\/?$/.test(path) || /\/exam\/run\/?$/.test(path);
   }
 
+  /**
+   * 从「上次练到哪」的记录里算出这次该落在第几题（练习页的「接着上次」用它）。
+   *
+   * 优先按题目 id 找：用户可能改了乱序设置、或者题库被追加/删过题，记下来的**序号**就不可信了，
+   * 而 id 是可信的。找不到 id 再退回序号，并夹进当前范围。
+   * 返回 -1 表示这份记录对这次练习没用（练习页据此不弹「接着上次」）。
+   */
+  function resumeIndex(saved, questions) {
+    if (!saved || typeof saved !== 'object') return -1;
+    const list = Array.isArray(questions) ? questions : [];
+    if (!list.length) return -1;
+    const qid = saved.qid ? String(saved.qid) : '';
+    if (qid) {
+      const at = list.findIndex((question) => question && String(question.id) === qid);
+      if (at >= 0) return at;
+    }
+    const index = Number(saved.index);
+    if (!Number.isFinite(index) || index < 0) return -1;
+    return Math.min(Math.floor(index), list.length - 1);
+  }
+
   function debounce(fn, wait = 240) {
     let timer = null;
     return function debounced(...args) {
@@ -644,6 +665,7 @@
     prefScope,
     scopedKey,
     isAnsweringHash,
+    resumeIndex,
     debounce,
     shuffle,
     stamp,

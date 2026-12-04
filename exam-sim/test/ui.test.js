@@ -473,6 +473,72 @@ async function runScenarios(window, dom, server, baseUrl) {
   [...doc.querySelectorAll('.scope-row select')][1].dispatchEvent(new window.Event('change'));
   await waitFor(() => !sessionTitle().includes('乱序'), { label: '还原为按题库顺序', timeout: 8000 });
 
+  section('DOM：练习中途离开，回来能接着上次练（或从头开始）');
+  const judgeUrl = `#/bank/${bankId}/practice?mode=type&type=judge`;
+  const peekJudge = await window.api.practice(bankId, { mode: 'type', type: 'judge' });
+  const judgeKey = (index) => (peekJudge.questions[index].answer || [])[0];
+  // 判断题在页面上是「√ / ×」两个大按钮（不是 .q-options .opt），按 key 找准那个
+  const clickJudge = (key) => {
+    const glyph = key === 'A' ? '√' : '×';
+    const button = [...doc.querySelectorAll('.judge-row .judge-btn')].find(
+      (node) => (node.querySelector('.glyph') || {}).textContent === glyph,
+    );
+    ok(button, `点到判断题「${glyph}」`);
+    if (button) button.click();
+    return button;
+  };
+
+  await navigate(judgeUrl, practiceReady('判断题'), '判断题练习页就绪');
+  const judgeTotal = doc.querySelectorAll('.sheet-cell').length;
+  ok(judgeTotal > 2, `判断题一组 ${judgeTotal} 题，够做这个实验`);
+  not(doc.querySelector('.modal'), '第一次进来不问「接着上次」（本来就没有上次）');
+
+  // 答对第 1 题 → 自动进第 2 题
+  clickJudge(judgeKey(0));
+  await waitFor(() => text().includes(`2 / ${judgeTotal}`), { label: '答对后自动进入第 2 题', timeout: 5000 });
+  eq(doc.querySelectorAll('.sheet-cell.is-correct').length, 1, '答题卡第 1 格标成对');
+
+  // 中途走开
+  await navigate('#/banks', '题型构成');
+  ok(true, '练习到一半走开了（去题库列表）');
+
+  // 回来：应该先问一句
+  await navigate(judgeUrl, practiceReady('判断题'), '回到判断题练习');
+  const resumeBox = await waitFor(() => doc.querySelector('.modal'), { label: '回来时弹出「接着上次」' });
+  has(resumeBox.textContent, '接着上次继续', '弹框给了「接着上次继续」');
+  has(resumeBox.textContent, '从头开始', '弹框给了「从头开始」');
+  has(resumeBox.textContent, '第 2 题', '弹框说清上次练到第几题');
+  has(resumeBox.textContent, '已作答 1 题', '弹框说清这一组答了几题');
+
+  // 选「接着上次继续」→ 落回第 2 题，第 1 题的判分也一起回来
+  [...doc.querySelectorAll('.modal-foot button')].find((node) => node.textContent.includes('接着上次')).click();
+  await waitFor(() => !doc.querySelector('.modal'), { label: '弹框关掉' });
+  has(text(), `2 / ${judgeTotal}`, '接着上次：直接落回上次那一题');
+  eq(doc.querySelectorAll('.sheet-cell.is-correct').length, 1, '接着上次：答题卡上那题的判分也回来了');
+  doc.querySelectorAll('.sheet-cell')[0].click();
+  await waitFor(() => doc.querySelector('.verdict'), { label: '翻回第 1 题能看到当初的判分', timeout: 3000 });
+  has(text(), '答对了', '接着上次：之前答过的题连判分一起恢复，不是只跳到位置上');
+
+  // 换成另一种练法不该串：单选题那组不认判断题的记录（此刻判断题的记录还活着）
+  await navigate(`#/bank/${bankId}/practice?mode=type&type=single`, practiceReady('单选题'), '换成单选题练习');
+  await tick(400);
+  not(doc.querySelector('.modal'), '换一种练法时，不会把判断题的记录套过来');
+  ok(doc.querySelectorAll('.sheet-cell').length > 2, '单选题这一组正常从第 1 题开局');
+
+  // 再回来，这次点「从头开始」
+  await navigate(judgeUrl, practiceReady('判断题'), '第二次回来');
+  await waitFor(() => doc.querySelector('.modal'), { label: '第二次询问要不要接着上次' });
+  [...doc.querySelectorAll('.modal-foot button')].find((node) => node.textContent.includes('从头开始')).click();
+  await waitFor(() => !doc.querySelector('.modal'), { label: '弹框关掉' });
+  has(text(), `1 / ${judgeTotal}`, '从头开始：回到第 1 题');
+  eq(doc.querySelectorAll('.sheet-cell.is-correct').length, 0, '从头开始：这一组的判分显示清空了');
+
+  // 选了「从头开始」那条记录就该没了，再进来不该再问一遍
+  await navigate('#/banks', '题型构成');
+  await navigate(judgeUrl, practiceReady('判断题'), '第三次进来');
+  await tick(400);
+  not(doc.querySelector('.modal'), '选了「从头开始」之后，再进来不会再问一遍');
+
   section('DOM：模拟考试组卷 → 交卷 → 成绩');
   await navigate(`#/bank/${bankId}/exam`, '试卷配置');
   has(text(), '多选题得分模式', '试卷配置有给分模式');

@@ -39,6 +39,85 @@
     storage.pref.set(SETTINGS_KEY, { autoNext, shuffle, shuffleQuestions });
   }
 
+  /* ── 「上次练到哪」 ─────────────────────────────────────
+   * 练习到一半被叫走（去别的页面、关掉标签、切账号）再回来，不该从第 1 题重开。
+   * 这里只记「第几题 + 这一组里的作答和判分」，按账号各存一份（storage.pref）。
+   *
+   * 为什么记这个不心疼：真正的成绩（错题本、答对答错数）一直在服务端按人存着，
+   * 和这份记录无关。丢了一份记录只丢了「刚才练到哪」，不会丢成绩。
+   */
+  const SNAPSHOT_KEY = 'practiceSnapshot.v1';
+  const SNAPSHOT_MAX = 6; // 最多同时记 6 种练法，再多就挤掉最旧的
+  const SNAPSHOT_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 放了一个月没动过的，就别翻出来问了
+
+  /**
+   * 一种「练法」的指纹：同一个题库 + 同样的筛选 + 同样的乱序开关，才算同一次练习。
+   * 换了题型 / 章节 / 乱序，题序就变了，硬要恢复只会指到另一道题上。
+   */
+  function snapshotSignature(parts) {
+    return [
+      parts.id,
+      parts.mode,
+      parts.type || '-',
+      parts.chapter || '-',
+      parts.size || 'all',
+      parts.offset || 0,
+      parts.shuffleQuestions ? 'shuffle' : 'ordered',
+      parts.shuffleOptions ? 'opt-shuffle' : 'opt-order',
+    ].join('|');
+  }
+
+  function readSnapshots() {
+    const raw = storage.pref.get(SNAPSHOT_KEY, {});
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  }
+
+  function writeSnapshot(entry) {
+    const all = readSnapshots();
+    all[entry.sig] = entry;
+    const kept = Object.values(all)
+      .filter((item) => item && item.sig)
+      .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
+      .slice(0, SNAPSHOT_MAX);
+    const next = {};
+    for (const item of kept) next[item.sig] = item;
+    storage.pref.set(SNAPSHOT_KEY, next);
+  }
+
+  function dropSnapshot(sig) {
+    const all = readSnapshots();
+    if (!Object.prototype.hasOwnProperty.call(all, sig)) return;
+    delete all[sig];
+    storage.pref.set(SNAPSHOT_KEY, all);
+  }
+
+  /** 这条记录现在还值得「接着练」吗？不值得就返回 null */
+  function resumeCandidate(saved, questions) {
+    if (!saved || typeof saved !== 'object') return null;
+    const updatedAt = Number(saved.updatedAt) || 0;
+    if (!updatedAt || Date.now() - updatedAt > SNAPSHOT_TTL_MS) return null;
+
+    const index = window.ui.resumeIndex(saved, questions);
+    if (index < 0) return null;
+
+    // 题库可能被改过：只认当前这一组里还存在的题
+    const ids = new Set(questions.map((question) => question.id));
+    const pick = (map) => {
+      const out = {};
+      for (const [qid, value] of Object.entries(map || {})) {
+        if (ids.has(qid)) out[qid] = value;
+      }
+      return out;
+    };
+    const answers = pick(saved.answers);
+    const verdicts = pick(saved.verdicts);
+    const answeredCount = Object.keys(verdicts).length;
+
+    // 上次其实什么都没做（停在第 1 题、也没作答）：不值得打扰用户
+    if (answeredCount === 0 && index === 0) return null;
+    return { index, answeredCount, updatedAt, answers, verdicts };
+  }
+
   window.Views.practice = {
     async render(ctx) {
       const id = ctx.bankId;
@@ -48,6 +127,16 @@
       const sizeParam = Number(ctx.query.get('size'));
       const offset = Number(ctx.query.get('offset')) || 0;
       const settings = loadSettings();
+      const sig = snapshotSignature({
+        id,
+        mode,
+        type,
+        chapter,
+        size: sizeParam,
+        offset,
+        shuffleQuestions: settings.shuffleQuestions,
+        shuffleOptions: settings.shuffle,
+      });
 
       ctx.setFocus(true);
 
@@ -80,14 +169,16 @@
       }
 
       /* ── 运行状态 ── */
+      // 上次练到哪：同一账号、同一种练法才认（换人就换档，见 storage.pref）
+      const resumable = resumeCandidate(readSnapshots()[sig], session.questions);
       const state = {
         questions: session.questions,
-        index: 0,
+        index: resumable ? resumable.index : 0,
         startIndex: session.startIndex || 0,
         size: session.size || session.questions.length,
         total: session.total || session.questions.length,
-        answers: {}, // qid → {keys, text, blanks}
-        verdicts: {}, // qid → {status, correct, score, max}
+        answers: resumable ? { ...resumable.answers } : {}, // qid → {keys, text, blanks}
+        verdicts: resumable ? { ...resumable.verdicts } : {}, // qid → {status, correct, score, max}
         favorites: new Set(session.favorites || []),
         done: false,
       };
@@ -149,10 +240,7 @@
         // 注意顺序：先排上「即将前进」，再重绘，提示条才会出现在解析块里
         if (verdict.status === 'correct' && settings.autoNext) scheduleAdvance(question.id);
 
-        paintHead();
-        paintBody();
-        paintFoot();
-        paintSheet();
+        paintAll(); // 里面会顺手把「练到哪」记下来
       }
 
       function pick(keys) {
@@ -247,10 +335,7 @@
 
         if (!ok) {
           toast('已记入错题本，看完参考答案再走', 'ok');
-          paintHead();
-          paintBody();
-          paintFoot();
-          paintSheet();
+          paintAll();
           return;
         }
         next();
@@ -688,7 +773,19 @@
             text: '查看本组成绩',
             on: { click: () => showSummary({ correct, wrong, done, rate }) },
           }),
-          h('button', { class: 'btn btn-block', type: 'button', text: '重新来一组', on: { click: () => window.App.render() } }),
+          // 「重新来一组」是明确要重开，先把「练到哪」的记录删掉，
+          // 否则重画后马上又弹「接着上次继续？」，等于刚说完重来又问要不要接着
+          h('button', {
+            class: 'btn btn-block',
+            type: 'button',
+            text: '重新来一组',
+            on: {
+              click: () => {
+                dropSnapshot(sig);
+                window.App.render();
+              },
+            },
+          }),
           h('a', { class: 'btn btn-block btn-ghost', href: `#/bank/${id}`, text: '回题库' }),
         ]);
 
@@ -795,11 +892,99 @@
         ]);
       }
 
+      /* ── 记下「练到哪」 ── */
+
+      // 上一次真正写进去的内容。用来避免「重画一次就写一次」，也免得无谓刷新时间戳。
+      let lastSnapshotJson = '';
+
+      function snapshotData() {
+        const current = byId();
+        return {
+          qid: current ? current.id : '',
+          index: state.index,
+          startIndex: state.startIndex,
+          size: state.size,
+          total: state.total,
+          answeredCount: Object.keys(state.verdicts).length,
+          answers: state.answers,
+          verdicts: state.verdicts,
+        };
+      }
+
+      /**
+       * 每次重画后把当前位置记下来 —— 用户随时可能被叫走，没有「合适时机」可挑。
+       * 三种情况会把记录删掉，而不是留着下次问：
+       *   1. 这一组已经走到头了（state.done）；
+       *   2. 整组都答完了；
+       *   3. 还什么都没做（停在第 1 题、也没作答）—— 留一条空记录只会下次白问一遍。
+       */
+      function saveSnapshot() {
+        if (state.done) {
+          dropSnapshot(sig);
+          lastSnapshotJson = '';
+          return;
+        }
+        const answeredCount = Object.keys(state.verdicts).length;
+        if (!answeredCount && state.index === 0) {
+          dropSnapshot(sig);
+          lastSnapshotJson = '';
+          return;
+        }
+        if (answeredCount >= state.questions.length) {
+          dropSnapshot(sig);
+          lastSnapshotJson = '';
+          return;
+        }
+        const data = snapshotData();
+        const json = JSON.stringify(data);
+        if (json === lastSnapshotJson) return;
+        lastSnapshotJson = json;
+        writeSnapshot({ sig, bankId: id, updatedAt: Date.now(), ...data });
+      }
+
+      /**
+       * 回来时问一句：接着上次练，还是从头开始。
+       *
+       * 关掉弹窗（× / Esc / 点遮罩）当作「接着上次」：默认不毁东西，
+       * 毁东西（清掉这一组的判分显示）才需要明确点一下。
+       */
+      function askResume(candidate) {
+        const where = state.startIndex + candidate.index + 1;
+        const when = window.ui.relativeTime(candidate.updatedAt);
+        modal({
+          title: '接着上次继续？',
+          body: h('div', { style: { display: 'grid', gap: '10px' } }, [
+            h('p', {
+              class: 'soft',
+              style: { lineHeight: '1.8', fontSize: '13.5px' },
+              text: `上次练到第 ${where} 题，这一组已作答 ${candidate.answeredCount} 题（${when}）。`,
+            }),
+            h('p', {
+              class: 'muted',
+              style: { fontSize: '12.5px' },
+              text: '选「从头开始」就回到第 1 题，这一组的判分显示会清掉；错题本和累计统计不受影响。',
+            }),
+          ]),
+          actions: [
+            { label: '从头开始', value: 'restart' },
+            { label: '接着上次继续', value: 'resume', kind: 'primary' },
+          ],
+        }).then((value) => {
+          if (value !== 'restart') return;
+          state.index = 0;
+          state.answers = {};
+          state.verdicts = {};
+          lastSnapshotJson = '';
+          paintAll(); // 什么都没做 → saveSnapshot 顺手把这条记录删掉
+        });
+      }
+
       function paintAll() {
         paintHead();
         paintBody();
         paintFoot();
         paintSheet();
+        saveSnapshot();
       }
 
       /* ── 导航 ── */
@@ -838,6 +1023,8 @@
             wrong > 0 ? { label: '练这一组的错题', value: 'wrong', kind: 'primary' } : { label: '再来一组', value: 'again', kind: 'primary' },
           ],
         }).then((value) => {
+          // 看完成绩再走（练错题 / 再来一组）都表示这一组结束了：别再问「接着上次」
+          if (value === 'wrong' || value === 'again') dropSnapshot(sig);
           if (value === 'wrong') ctx.go(`#/bank/${id}/practice?mode=wrong`);
           if (value === 'again') window.App.render();
         });
@@ -871,6 +1058,7 @@
         );
         footHost.replaceChildren(h('span', { class: 'muted', style: { fontSize: '12.5px' }, text: '本组结束' }));
         state.done = true;
+        dropSnapshot(sig); // 走到头了，没必要再问「接着上次」
       }
 
       /* ── 键盘 ── */
@@ -919,7 +1107,10 @@
         document.removeEventListener('keydown', onKey);
       };
 
+      // 刚恢复出来的内容不必再写一遍（写了也只是把时间戳刷新成「刚刚」）
+      lastSnapshotJson = resumable ? JSON.stringify(snapshotData()) : '';
       paintAll();
+      if (resumable) askResume(resumable);
       return wrap;
     },
   };
