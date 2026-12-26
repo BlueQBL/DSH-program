@@ -28,7 +28,7 @@ const LIMITS = {
   /** 正文上限：10 分钟的口语大约是 1500~3000 字，2 万字绰绰有余 */
   textChars: 20000,
   titleChars: 60,
-  /** 留档条数上限（整机），超了从最旧的开始清，星标的一律留住 */
+  /** 留档条数上限（**每个主人**各 400，不是整机；见 store.js 的 trim） */
   records: 400,
   limitMax: 200,
   /** 单条录音文件上限：和上游一样 25MB */
@@ -40,6 +40,15 @@ const LIMITS = {
   /** 说话人上限 */
   speakers: 8,
 };
+
+/**
+ * 留档的主人。
+ *
+ * 没有账号的时候这个字段一直不看（不登录 = 本地模式，全在 'local' 这一桶），
+ * 但**字段要一直写着**：加了账号之后，老记录不能变成「谁都能看」或者「谁都看不到」。
+ * 判据在 lib/auth-rules.js 里（纯函数，record.js 只 require 它，不碰 crypto）。
+ */
+const { LOCAL_OWNER, normalizeOwner } = require('./auth-rules.js');
 
 const SOURCES = new Set(['mic', 'upload', 'offline']);
 
@@ -210,6 +219,8 @@ function normalizeRecord(raw) {
     source,
     offline: Boolean(input.offline),
     starred: Boolean(input.starred),
+    // 谁写的。不登录是 'local'，登录之后是账号 id（判据见 store.js 的 scope）
+    owner: normalizeOwner(input.owner),
     // ── 转写之后长出来的那几样 ──
     segments: normalizeSegments(input.segments),
     translation: normalizeTranslation(input.translation),
@@ -244,13 +255,25 @@ function summarize(record) {
     translation: record.translation ? { to: record.translation.to, toName: record.translation.toName } : null,
     keywords: Array.isArray(record.keywords) ? record.keywords.slice(0, 6).map((k) => k.word) : [],
     speakerCount: record.speakers && record.speakers.speakers ? record.speakers.speakers.length : 0,
+    // 这一条归谁。列表里用不上，但排查「怎么这条看不见」时第一眼就要看它
+    owner: record.owner,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
 }
 
 function sortByUpdated(records) {
-  return (records || []).slice().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  // 时间戳是毫秒精度：同一毫秒里连着存的几条会打平。
+  // 打平时**绝不能**拿「进来的顺序」当判据 —— 同一个集合排两遍会翻面（不幂等），
+  // 而 trim 正是拿排完的尾巴当「最旧的」删掉的：几百条连着存（认领 / 导入）的时候，
+  // 删掉的会是刚存进去的那条。
+  // 第二判据用 id：它是 `v_<时间戳36进制>_<4位随机>`，自带时间，稳定、幂等。
+  return (records || [])
+    .slice()
+    .sort(
+      (a, b) =>
+        String(b.updatedAt).localeCompare(String(a.updatedAt)) || String(b.id || '').localeCompare(String(a.id || ''))
+    );
 }
 
 /** 筛选：关键词（标题 + 正文）、语种、星标 */
@@ -309,6 +332,8 @@ function exportBundle(records, format) {
 module.exports = {
   LIMITS,
   SOURCES,
+  LOCAL_OWNER,
+  normalizeOwner,
   nowIso,
   clip,
   makeId,

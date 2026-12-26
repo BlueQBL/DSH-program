@@ -190,6 +190,16 @@ async function ensureDraft(api) {
   await wait(500);
 }
 
+/**
+ * 截图里注册用的账号名。
+ *
+ * 带随机后缀：同一个 data 目录里会注册好几次（两个视口 + 单独跑那一格），
+ * 固定名字第二次就会被「这个名字已经有人用了」拦下来 —— 那不是 bug，是设计。
+ */
+function shotUserName(narrow) {
+  return `截图${narrow ? 'm' : 'd'}${Math.random().toString(36).slice(2, 5)}`;
+}
+
 /** 留档里一条都没有就现录一条（某一格被单独跑的时候靠它兜底） */
 async function seedIfEmpty(api) {
   const total = Number(await api.evaluate('document.getElementById("history-count").textContent'));
@@ -596,6 +606,371 @@ const SCENES = {
       if (!/^\s*1\s*$/m.test(srt)) throw new Error('.srt 的第一条没有编号');
       await api.evaluate('document.getElementById("tab-text").click(); true');
       await wait(200);
+    },
+  },
+  /**
+   * 登录弹层。
+   *
+   * 账号是**可选**的，所以要紧的是两件事：
+   *   ① 没登录的时候报头上写的是「登录」，而且点得开
+   *   ② 弹层里那几个框该露的都露出来了（不然填不了）
+   */
+  login: {
+    label: '登录',
+    full: false,
+    async run(api) {
+      const before = JSON.parse(
+        await api.evaluate(
+          'JSON.stringify({ signin: !document.getElementById("account-signin").hidden, self: !document.getElementById("account-self").hidden })'
+        )
+      );
+      if (!before.signin || before.self) throw new Error(`没登录时报头不对：${JSON.stringify(before)}`);
+
+      await api.evaluate('document.getElementById("account-signin").click(); true');
+      await api.waitFor('document.getElementById("auth-overlay").hidden === false', 10000, '登录弹层打开');
+      await wait(300);
+
+      const shown = JSON.parse(
+        await api.evaluate(`JSON.stringify({
+          title: document.getElementById('auth-title').textContent,
+          name: !document.getElementById('auth-name-field').hidden,
+          password: !document.getElementById('auth-password-field').hidden,
+          confirm: !document.getElementById('auth-confirm-field').hidden,
+          code: document.getElementById('auth-code-field').hidden === false,
+          remember: !document.getElementById('auth-remember-row').hidden,
+          tabs: !document.querySelector('.auth__tabs').hidden,
+        })`)
+      );
+      const bad = Object.entries({
+        标题不是登录: shown.title !== '登录',
+        没有名字框: !shown.name,
+        没有密码框: !shown.password,
+        注册才有的确认框露出来了: shown.confirm,
+        找回才有的恢复码框露出来了: shown.code,
+        没有记住我: !shown.remember,
+        没有登录注册两个页签: !shown.tabs,
+      })
+        .filter(([, v]) => v)
+        .map(([k]) => k);
+      if (bad.length) throw new Error('登录弹层不对：' + bad.join('、') + ' → ' + JSON.stringify(shown));
+
+      // Esc 也要能关（弹层在最上面，优先于抽屉）
+      await api.evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); true');
+      await wait(300);
+      const closed = await api.evaluate('document.getElementById("auth-overlay").hidden');
+      if (!closed) throw new Error('按 Esc 之后登录弹层还在');
+
+      // 打开着拍一张
+      await api.evaluate('document.getElementById("account-signin").click(); true');
+      await api.waitFor('document.getElementById("auth-overlay").hidden === false', 10000, '登录弹层再打开');
+      await wait(300);
+    },
+  },
+  /**
+   * 注册：走完整条路 —— 填表 → 提交 → 拿到恢复码 → 报头变成账号。
+   *
+   * 钉住四件事：
+   *   ① 注册成功之后**报头立刻变成头像 + 名字**（不是还得刷新一下）
+   *   ② 恢复码**当场显示**（服务端只存哈希，过了这一次就没了）
+   *   ③ 前端先拦一层（两次密码不一样不用等服务端来回）
+   *   ④ 换身份之后**稿子那一侧清干净了**（绑着上一个桶的记录会出怪事，见 app.js 那段注释）
+   */
+  register: {
+    label: '注册（恢复码只显示这一次）',
+    full: false,
+    async run(api) {
+      // 同一个 data 目录、两个视口各跑一次 —— 名字按视口区分，不然第二次会「这个名字已经有人用了」
+      const narrow = await api.evaluate('window.innerWidth < 600');
+      const name = shotUserName(narrow);
+      const password = 'shot-password-1';
+
+      await api.evaluate('document.getElementById("account-signin").click(); true');
+      await api.waitFor('document.getElementById("auth-overlay").hidden === false', 10000, '登录弹层打开');
+      await api.evaluate('document.getElementById("auth-tab-register").click(); true');
+      await wait(250);
+
+      const reg = JSON.parse(
+        await api.evaluate(`JSON.stringify({
+          title: document.getElementById('auth-title').textContent,
+          confirm: !document.getElementById('auth-confirm-field').hidden,
+          submit: document.getElementById('auth-submit').textContent,
+        })`)
+      );
+      if (reg.title !== '注册' || !reg.confirm) throw new Error(`切到注册页签没生效：${JSON.stringify(reg)}`);
+
+      // 先试一次「两次密码不一样」—— 这一层是前端先拦的，不该发请求
+      await api.evaluate(`(() => {
+        document.getElementById('auth-name').value = ${JSON.stringify(name)};
+        document.getElementById('auth-password').value = ${JSON.stringify(password)};
+        document.getElementById('auth-confirm').value = 'not-the-same';
+        document.getElementById('auth-submit').click();
+        return true;
+      })()`);
+      await wait(400);
+      const blocked = JSON.parse(
+        await api.evaluate(
+          'JSON.stringify({ err: document.getElementById("auth-error").textContent, open: !document.getElementById("auth-overlay").hidden })'
+        )
+      );
+      if (!/两次输入的密码不一样/.test(blocked.err)) throw new Error(`两次密码不一样没被拦下：${JSON.stringify(blocked)}`);
+      if (!blocked.open) throw new Error('拦下了却把弹层关了');
+
+      // 改对，真的提交
+      await api.evaluate(`(() => {
+        document.getElementById('auth-confirm').value = ${JSON.stringify(password)};
+        document.getElementById('auth-submit').click();
+        return true;
+      })()`);
+      await api.waitFor('document.getElementById("auth-code-shown").hidden === false', 30000, '恢复码显示出来');
+      await wait(400);
+
+      const code = await api.evaluate('document.getElementById("auth-code-value").textContent');
+      if (!/^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(code)) throw new Error(`恢复码形状不对：${code}`);
+
+      const head = JSON.parse(
+        await api.evaluate(
+          'JSON.stringify({ self: !document.getElementById("account-self").hidden, signin: !document.getElementById("account-signin").hidden, name: document.getElementById("account-name").textContent, initial: document.querySelector("#account-avatar .avatar__text").textContent })'
+        )
+      );
+      if (!head.self || head.signin) throw new Error(`注册完报头没换成账号：${JSON.stringify(head)}`);
+      if (head.name !== name) throw new Error(`报头显示的名字不对：${head.name} ≠ ${name}`);
+      if (!head.initial) throw new Error('头像没画出首字母');
+    },
+  },
+  /**
+   * 登录之后：稿子清干净 → 改名字 → 退出再用新名字登回来 → 菜单里能看到那几项 → 本地那桶的留档能认领过来。
+   *
+   * 这一格是整份截图自检里最值钱的一格之一，因为它验的是**换身份那一下**：
+   *   ① 先在本地模式下录一条（稿子里有字、绑着 local 桶里的记录）
+   *   ② 注册一个账号 → 稿子必须被清空
+   *      （不清的话：接着改一个字 → PATCH 404（不是他的记录）→ saveDraft 的兜底
+   *       「重新建一条」把它存到新账号名下 —— 「登录之后我的稿子变了主人」）
+   *   ③ 改名字：报头跟着换，「最近登录过」里那一条**也得换成新名字**
+   *      （旧名字留在那儿，下次点一下它，密码自然对不上 —— 用户报的第一个毛病）
+   *   ④ 退出 → 用新名字登回去：**登进去那一下弹层得自己收起来**
+   *      （不然人已经登进去了框还压在页面上，非得手点 × 才走 —— 用户报的第二个毛病）
+   *      顺带钉一条：塞一个登不上去的假名字进「最近登录过」，被拒一次之后它得自己消失
+   *   ⑤ 菜单里出现「把本地的 N 条留档认领过来」（刚才录的那条还在 local 桶里）
+   */
+  account: {
+    label: '账号菜单',
+    full: false,
+    async run(api) {
+      // ① 先在本地模式下录一条
+      await api.evaluate('document.getElementById("rec-key").click(); true');
+      await api.waitFor('document.getElementById("tape").dataset.phase === "recording"', 15000, '开始录音');
+      await wait(1600);
+      await api.evaluate('document.getElementById("rec-key").click(); true');
+      await api.waitFor('document.getElementById("tape").dataset.phase === "done"', 60000, '转写完成');
+      await wait(400);
+      const before = await api.evaluate('document.getElementById("editor").value.length');
+      if (!before) throw new Error('这一格得先有一条稿子，才测得出「换账号有没有清空」');
+
+      const password = 'shot-password-1';
+      let name = '';
+
+      // ② 注册（这一格要能单独跑，所以账号可能是刚注册的）
+      const self = await api.evaluate('!document.getElementById("account-self").hidden');
+      if (!self) {
+        const narrow = await api.evaluate('window.innerWidth < 600');
+        name = shotUserName(narrow);
+        await api.evaluate('document.getElementById("account-signin").click(); true');
+        await api.waitFor('document.getElementById("auth-overlay").hidden === false', 10000, '登录弹层打开');
+        await api.evaluate('document.getElementById("auth-tab-register").click(); true');
+        await wait(200);
+        await api.evaluate(`(() => {
+          document.getElementById('auth-name').value = ${JSON.stringify(name)};
+          document.getElementById('auth-password').value = ${JSON.stringify(password)};
+          document.getElementById('auth-confirm').value = ${JSON.stringify(password)};
+          document.getElementById('auth-submit').click();
+          return true;
+        })()`);
+        await api.waitFor('document.getElementById("auth-code-shown").hidden === false', 30000, '恢复码显示出来');
+        await wait(300);
+        await api.evaluate('document.getElementById("auth-code-done").click(); true');
+        await wait(500);
+      }
+
+      const closed = await api.evaluate('document.getElementById("auth-overlay").hidden');
+      if (!closed) throw new Error('点「抄好了」之后弹层没收起来');
+
+      // 换身份之后稿子那一侧必须是空的
+      const draft = await api.evaluate('document.getElementById("editor").value');
+      if (draft !== '') throw new Error(`换账号之后稿子没清空：「${draft.slice(0, 30)}」`);
+      const state = JSON.parse(
+        await api.evaluate(
+          'JSON.stringify({ saved: document.getElementById("fact-saved").textContent, newBtn: document.getElementById("new-session").hidden })'
+        )
+      );
+      if (state.saved !== '—') throw new Error(`换账号之后「写进留档」那一格没清：${state.saved}`);
+      if (!state.newBtn) throw new Error('稿子空了，「开一条新的」还挂着');
+
+      // ③ 改名字（「已经是登录着的」那一支没有密码可填，改完名字的那几条就先跳过）
+      if (name) {
+        const newName = `${name}改`;
+        await api.evaluate('document.getElementById("account-self").click(); true');
+        await api.waitFor('document.getElementById("account-menu").hidden === false', 10000, '账号菜单打开');
+        await api.evaluate('document.getElementById("account-rename").click(); true');
+        await api.waitFor('document.getElementById("auth-overlay").hidden === false', 10000, '改名字弹层打开');
+        await wait(250);
+        const form = JSON.parse(
+          await api.evaluate(`JSON.stringify({
+            title: document.getElementById('auth-title').textContent,
+            name: document.getElementById('auth-name').value,
+            password: !document.getElementById('auth-password-field').hidden,
+          })`)
+        );
+        if (form.title !== '改名字') throw new Error(`改名字那个形态不对：${JSON.stringify(form)}`);
+        if (form.name !== name) throw new Error(`改名字没把现在的名字填进去：${form.name}`);
+        if (form.password) throw new Error('改名字不该要密码（它只是个显示用的名字）');
+
+        await api.evaluate(`(() => {
+          document.getElementById('auth-name').value = ${JSON.stringify(newName)};
+          document.getElementById('auth-submit').click();
+          return true;
+        })()`);
+        await api.waitFor(
+          `document.getElementById("account-name").textContent === ${JSON.stringify(newName)}`,
+          30000,
+          '报头换成新名字'
+        );
+        await wait(400);
+
+        const renamed = JSON.parse(
+          await api.evaluate(`JSON.stringify({
+            open: !document.getElementById('auth-overlay').hidden,
+            recents: JSON.parse(localStorage.getItem('vt.accounts.v1') || '[]').map((x) => x.name),
+          })`)
+        );
+        if (renamed.open) throw new Error('改完名字，弹层还留在页面上');
+        if (renamed.recents.includes(name)) {
+          throw new Error(`改名字之后「最近登录过」里还留着旧名字「${name}」：${JSON.stringify(renamed.recents)}`);
+        }
+        if (!renamed.recents.includes(newName)) {
+          throw new Error(`改名字之后「最近登录过」里没有新名字「${newName}」：${JSON.stringify(renamed.recents)}`);
+        }
+
+        // ④ 退出 → 打开登录 → 把名字框清空，让「最近登录过」全列出来
+        await api.evaluate('document.getElementById("account-self").click(); true');
+        await api.waitFor('document.getElementById("account-menu").hidden === false', 10000, '账号菜单打开');
+        await api.evaluate('document.getElementById("account-logout").click(); true');
+        await api.waitFor('document.getElementById("account-signin").hidden === false', 15000, '退出登录');
+        await wait(300);
+
+        await api.evaluate('document.getElementById("account-signin").click(); true');
+        await api.waitFor('document.getElementById("auth-overlay").hidden === false', 10000, '登录弹层打开');
+
+        // ④-a 「一个登不上去的名字」得能自己从列表里走掉 —— 浏览器里可能已经躺着一个了
+        //     （这个 bug 之前改名字留下的旧名字就是这样）。塞一个进来，登一次、被拒一次，它就该没了。
+        await api.evaluate(`(() => {
+          const key = 'vt.accounts.v1';
+          const list = JSON.parse(localStorage.getItem(key) || '[]');
+          list.push({ name: '幽灵账号', at: 0 });
+          localStorage.setItem(key, JSON.stringify(list));
+          const el = document.getElementById('auth-name');
+          el.value = '';
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          return true;
+        })()`);
+        await wait(200);
+        const withGhost = JSON.parse(
+          await api.evaluate(
+            `JSON.stringify([...document.querySelectorAll('#auth-recent .auth__chip')].map((b) => b.textContent.trim()))`
+          )
+        );
+        if (!withGhost.includes('幽灵账号')) throw new Error(`没把那把假名字塞进「最近登录过」：${JSON.stringify(withGhost)}`);
+        await api.evaluate(`(() => {
+          document.getElementById('auth-name').value = '幽灵账号';
+          document.getElementById('auth-password').value = 'definitely-wrong-1';
+          document.getElementById('auth-submit').click();
+          return true;
+        })()`);
+        await api.waitFor('document.getElementById("auth-error").hidden === false', 15000, '登录被拒');
+        await wait(250);
+        const afterFail = JSON.parse(
+          await api.evaluate(`JSON.stringify({
+            err: document.getElementById('auth-error').textContent,
+            recents: JSON.parse(localStorage.getItem('vt.accounts.v1') || '[]').map((x) => x.name),
+          })`)
+        );
+        if (!/名字或密码不对/.test(afterFail.err)) throw new Error(`登不进去的账号没报「名字或密码不对」：${afterFail.err}`);
+        if (afterFail.recents.includes('幽灵账号')) {
+          throw new Error(`登不上去的名字还留在「最近登录过」里：${JSON.stringify(afterFail.recents)}`);
+        }
+
+        await api.evaluate(`(() => {
+          const el = document.getElementById('auth-name');
+          el.value = '';
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          return true;
+        })()`);
+        await wait(250);
+        const chips = JSON.parse(
+          await api.evaluate(
+            `JSON.stringify([...document.querySelectorAll('#auth-recent .auth__chip')].map((b) => b.textContent.trim()))`
+          )
+        );
+        if (chips.includes(name)) {
+          throw new Error(`退出之后「最近登录过」里还摆着改之前的旧名字「${name}」：${JSON.stringify(chips)}`);
+        }
+        if (!chips.includes(newName)) {
+          throw new Error(`「最近登录过」里没有新名字「${newName}」：${JSON.stringify(chips)}`);
+        }
+
+        // 点一下新名字那个 chip 登回去：**弹层必须自己收起来**
+        await api.evaluate(`(() => {
+          const chip = [...document.querySelectorAll('#auth-recent .auth__chip')]
+            .find((b) => b.textContent.trim() === ${JSON.stringify(newName)});
+          if (chip) chip.click();
+          document.getElementById('auth-password').value = ${JSON.stringify(password)};
+          document.getElementById('auth-submit').click();
+          return true;
+        })()`);
+        await api.waitFor(
+          `document.getElementById("account-name").textContent === ${JSON.stringify(newName)} && document.getElementById("account-signin").hidden`,
+          30000,
+          '用新名字登回去'
+        );
+        await wait(400);
+        const stillOpen = await api.evaluate('!document.getElementById("auth-overlay").hidden');
+        if (stillOpen) {
+          throw new Error('登录成功之后登录弹层还留在页面上（人已经登进去了，框还得手点 × 才走）');
+        }
+        // 那行「已登录：XXX」不许赖在录音台下面（那是状态行，不刷新就一直在 —— 用户报的）
+        const hint = JSON.parse(
+          await api.evaluate(
+            `JSON.stringify({
+              now: document.getElementById('rec-hint').textContent.replace(/\\s+/g, ' ').trim(),
+            })`
+          )
+        );
+        if (/已登录|注册好了|退出登录/.test(hint.now)) {
+          throw new Error(`换账号那句话还占着录音台下面那行提示：「${hint.now}」`);
+        }
+        if (!/录音只在这台机器上处理/.test(hint.now)) {
+          throw new Error(`状态行没回到出厂那句话：「${hint.now}」`);
+        }
+        // 好消息是浮层说的，而且会自己走（最多等 6 秒）
+        await api.waitFor('document.getElementById("toast").hidden === true', 6000, '浮层自己消失');
+        name = newName;
+      }
+
+      // ⑤ 账号菜单
+      await api.evaluate('document.getElementById("account-self").click(); true');
+      await api.waitFor('document.getElementById("account-menu").hidden === false', 10000, '账号菜单打开');
+      await wait(300);
+      const menu = JSON.parse(
+        await api.evaluate(`JSON.stringify({
+          head: document.getElementById('account-menu-head').textContent,
+          items: [...document.querySelectorAll('.account-menu__item')].filter((b) => !b.hidden).map((b) => b.textContent),
+        })`)
+      );
+      if (!/已登录/.test(menu.head)) throw new Error(`菜单头不对：${menu.head}`);
+      for (const want of ['改名字…', '改密码…', '退出登录']) {
+        if (!menu.items.includes(want)) throw new Error(`账号菜单里少了「${want}」：${JSON.stringify(menu.items)}`);
+      }
+      const claim = menu.items.find((t) => /认领/.test(t));
+      if (!claim) throw new Error(`本地还有留档，菜单里却没有认领那一条：${JSON.stringify(menu.items)}`);
     },
   },
 };

@@ -40,6 +40,18 @@ import {
   PCM_RATE,
   MAX_SECONDS,
 } from './recorder.js';
+import {
+  authFormError,
+  paintAvatar,
+  passwordHint,
+  readRecentAccounts,
+  writeRecentAccounts,
+  rememberAccount,
+  renameRememberedAccount,
+  forgetRecentAccount,
+  matchRecentAccounts,
+  formatRecoveryCode,
+} from './auth.js';
 
 const $ = (id) => document.getElementById(id);
 const STORE_KEY = { lang: 'vt.lang', model: 'vt.model', stream: 'vt.stream', autoTranslate: 'vt.autoTranslate', translateTo: 'vt.translateTo' };
@@ -88,6 +100,13 @@ const state = {
   autoTranslate: true,
   translateTo: 'en',
   targets: [], // 可选的翻译目标语言
+  // ── 账号（可选；不登录就是本地模式） ──
+  account: null, // 当前登录的账号（publicUser 那个形状）
+  authMode: 'login',
+  registerOpen: true,
+  registerClosedMessage: '',
+  localCount: 0, // 本地那一桶里还有几条（登录之后能认领过来）
+  recentAccounts: [],
 };
 
 /* ── 小工具 ─────────────────────────────────────────────── */
@@ -106,6 +125,18 @@ function toast(message, tone = '', ms = 2600) {
 function notice(message, tone = '') {
   el.recHint.textContent = message || '';
   el.recHint.dataset.tone = tone;
+}
+
+/**
+ * 把录音台下面那行提示放回原样。
+ *
+ * 那行是**「现在在干什么」**的位置（在开麦克风 / 在转写 / 转写完成 / 出错了），
+ * 状态没了就该回到那句出厂的说明 —— 不能把一句一次性的好消息长期占在那儿。
+ * 出厂文字**只从 index.html 读**（cacheEls 里存进 el.recHintHome），
+ * 别在这里再抄一遍：抄一遍就有两份，迟早对不上。
+ */
+function resetNotice() {
+  notice(el.recHintHome, '');
 }
 
 function noticeMain(message, tone = '') {
@@ -1494,6 +1525,344 @@ function loadRecordIntoEditor(record) {
   noticeMain('');
 }
 
+/* ── 账号 ───────────────────────────────────────────────────
+ *
+ * 账号是**可选**的：不登录就是原来那样（「本地模式」，留档写在 local 那一桶）。
+ * 登录之后多出账号，以及「按人分开的留档」—— 服务端那边每个请求都过一遍
+ * ownerScope()，所以换了账号就真的看不到别人的留档，不是靠界面藏起来。
+ *
+ * 换账号时**稿子那一侧要清干净**（resetDraft + resetDesk）：
+ * 编辑器里那份稿子绑的是上一个桶里的记录，接着改就会 PATCH 出去、
+ * 拿到 404 再被「重新建一条」的兜底存到新账号名下 —— 那是最难解释的一种怪事。
+ */
+
+/** 五种形态共用同一个弹层，差别只在「露出哪几个输入框」 */
+const AUTH_MODES = {
+  login: { title: '登录', submit: '登录', name: '名字', password: '密码', show: { name: 1, password: 1, remember: 1, forgot: 1, tabs: 1 } },
+  register: { title: '注册', submit: '注册', name: '名字', password: '密码', show: { name: 1, password: 1, confirm: 1, remember: 1, tabs: 1 } },
+  recover: { title: '用恢复码重置', submit: '重置并登录', show: { name: 1, code: 1, new: 1, confirm: 1, remember: 1 } },
+  name: { title: '改名字', submit: '保存', name: '新名字', show: { name: 1 } },
+  password: { title: '改密码', submit: '保存', password: '原密码', show: { password: 1, new: 1, confirm: 1 } },
+};
+
+function setAuthError(message) {
+  const box = el.authError;
+  box.textContent = message || '';
+  box.hidden = !message;
+}
+
+function setAuthHint(text, level) {
+  el.authHint.textContent = text || '';
+  el.authHint.dataset.level = level || '';
+}
+
+/** 打开登录弹层。mode 就是 AUTH_MODES 里那几个键之一 */
+function openAuth(mode) {
+  const key = AUTH_MODES[mode] ? mode : 'login';
+  state.authMode = key;
+  const conf = AUTH_MODES[key];
+  const show = conf.show || {};
+
+  el.authTitle.textContent = conf.title;
+  el.authSubmit.textContent = conf.submit;
+  setAuthError('');
+  setAuthHint('');
+  el.authCodeShown.hidden = true;
+
+  // 露出该露的那几个
+  for (const name of ['name', 'password', 'code', 'new', 'confirm']) {
+    const field = el.authFields[name];
+    if (field) field.hidden = !show[name];
+  }
+  el.authRememberRow.hidden = !show.remember;
+  el.authForgot.hidden = !show.forgot;
+  el.authTabs.hidden = !show.tabs;
+  el.authBody.textContent = AUTH_BODY[key] || '';
+  if (conf.name && el.authNameLabel) el.authNameLabel.textContent = conf.name;
+  if (conf.password) el.authPasswordLabel.textContent = conf.password;
+
+  // 每个形态下「按哪个键」都是它的主按钮，另一个是取消
+  for (const tab of el.authTabs_) {
+    const on = tab.dataset.mode === key;
+    tab.setAttribute('aria-selected', on ? 'true' : 'false');
+    tab.tabIndex = on ? 0 : -1;
+  }
+  if (key === 'register' && !state.registerOpen) {
+    setAuthError(el.registerClosedMessage || '这台服务关了注册');
+    el.authSubmit.disabled = true;
+  } else {
+    el.authSubmit.disabled = false;
+  }
+
+  // 清掉上一次留下的输入（密码不要留在框里）
+  for (const name of ['password', 'code', 'new', 'confirm']) {
+    const input = el.authInputs[name];
+    if (input) input.value = '';
+  }
+  if (key === 'login' || key === 'register' || key === 'recover') {
+    if (key !== 'name') el.authName.value = state.account ? state.account.name : el.authName.value || '';
+  }
+  if (key === 'name' && state.account) el.authName.value = state.account.name;
+
+  renderRecentAccounts();
+  el.authOverlay.hidden = false;
+  el.authScrim.hidden = false;
+  setTimeout(() => {
+    const first = key === 'password' ? el.authInputs.password : el.authName.hidden ? el.authInputs.password : el.authName;
+    try {
+      first.focus({ preventScroll: true });
+    } catch {
+      /* 有些环境不支持 focus 选项 */
+    }
+  }, 40);
+}
+
+const AUTH_BODY = {
+  login: '登录之后，留档按人分开存（你只看得到自己的那些）。',
+  register: '注册一个新账号。注册成功会给一把恢复码 —— 忘了密码时它是唯一的自助入口。',
+  recover: '填名字、恢复码和新密码。恢复成功会换一把新的恢复码，旧的那把当场作废。',
+  name: '名字只是个显示用的名字，改它不需要密码。',
+  password: '改密码之后，别的设备上的登录会立刻失效。',
+};
+
+function closeAuth() {
+  el.authOverlay.hidden = true;
+  el.authScrim.hidden = true;
+  if (state.account) el.accountSelf.focus();
+  else el.accountSignin.focus();
+}
+
+/** 最近登录过的账号：点一下把名字填进去（只有登录那个形态有） */
+function renderRecentAccounts() {
+  const box = el.authRecent;
+  box.innerHTML = '';
+  const list = state.authMode === 'login' ? matchRecentAccounts(readRecentAccounts(), el.authName.value) : [];
+  box.hidden = !list.length;
+  for (const item of list) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'auth__chip';
+    const avatar = document.createElement('span');
+    avatar.className = 'avatar';
+    paintAvatar(avatar, { name: item.name });
+    const label = document.createElement('span');
+    label.textContent = item.name;
+    chip.appendChild(avatar);
+    chip.appendChild(label);
+    chip.addEventListener('click', () => {
+      el.authName.value = item.name;
+      renderRecentAccounts();
+      el.authInputs.password.focus();
+    });
+    box.appendChild(chip);
+  }
+}
+
+/** 密码框下面那句强度提示（纯提示，不拦提交） */
+function updateAuthHint() {
+  const mode = state.authMode;
+  const pwd = mode === 'password' ? el.authInputs.new.value : el.authInputs.password.value;
+  const hint = mode === 'login' ? { level: 'empty', text: '' } : passwordHint(pwd);
+  setAuthHint(hint.text, hint.level);
+}
+
+/** 提交。五种形态各走各的接口，但错误都从同一处显示 */
+async function submitAuth() {
+  const mode = state.authMode;
+  const name = el.authName.value.trim();
+  const password = el.authInputs.password.value;
+  const code = el.authInputs.code.value.trim();
+  const newPassword = el.authInputs.new.value;
+  const confirm = el.authInputs.confirm.value;
+
+  // 先自己看一眼（和服务端同一份规则，见 js/auth-rules.mjs）：省一次来回
+  const wrong = authFormError({
+    mode,
+    // 改密码那一路没有名字输入框，规则里「密码不能和名字一样」要用到当前账号的名字
+    name: mode === 'password' ? (state.account && state.account.name) || '' : name,
+    password,
+    confirm,
+    newPassword,
+    code,
+  });
+  if (wrong) {
+    setAuthError(wrong);
+    return;
+  }
+
+  el.authSubmit.disabled = true;
+  const label = el.authSubmit.textContent;
+  el.authSubmit.textContent = '正在处理…';
+  setAuthError('');
+  try {
+    if (mode === 'login') {
+      const out = await api.login({ name, password, remember: el.authRemember.checked });
+      await afterIdentityChange(out.user, `已登录：${out.user.name}`);
+    } else if (mode === 'register') {
+      const out = await api.register({ name, password, remember: el.authRemember.checked });
+      // 有恢复码要显示就留着弹层，没有的话 afterIdentityChange 自己会收起来
+      await afterIdentityChange(out.user, `注册好了：${out.user.name}`, { keepAuth: Boolean(out.recoveryCode) });
+      if (out.recoveryCode) showRecoveryCode(out.recoveryCode);
+    } else if (mode === 'recover') {
+      const out = await api.recoverAccount({ name, code, newPassword, remember: el.authRemember.checked });
+      await afterIdentityChange(out.user, `密码重置了，已登录：${out.user.name}`, { keepAuth: Boolean(out.recoveryCode) });
+      if (out.recoveryCode) showRecoveryCode(out.recoveryCode);
+    } else if (mode === 'name') {
+      // 旧名字得**在改之前**记下来：`state.account` 一改成新名字，下面那句
+      // renameRememberedAccount 的「改成谁」和「原来是谁」就成了同一个字，
+      // 于是它删掉的是新名字那条、旧名字那条留在「最近登录过」里 ——
+      // 下次点一下旧名字，密码当然对不上（用户报的就是这个）。
+      const oldName = state.account ? state.account.name : '';
+      const out = await api.renameAccount(name);
+      state.account = out.user;
+      state.recentAccounts = renameRememberedAccount(readRecentAccounts(), oldName, out.user.name);
+      writeRecentAccounts(state.recentAccounts);
+      paintAccount();
+      closeAuth();
+      toast(out.unchanged ? '名字没变' : `名字改成「${out.user.name}」了`);
+    } else if (mode === 'password') {
+      const out = await api.changePassword({ oldPassword: password, newPassword, remember: true });
+      state.account = out.user;
+      paintAccount();
+      closeAuth();
+      toast('密码改好了（别的设备上的登录已失效）', '', 3600);
+    }
+  } catch (err) {
+    // 「最近登录过」只是个输入捷径：服务端**明确说凭据不对**的时候就把这个名字从列表里去掉，
+    // 免得人一次次点同一个登不上去的名字（改过名字之后旧名字就是这么留下来的）。
+    // 网络断了 / 5xx / 被限速 一律不删 —— 那不是这个名字的问题。
+    if (mode === 'login' && err.payload && err.payload.code === 'invalid') {
+      state.recentAccounts = forgetRecentAccount(readRecentAccounts(), name);
+      writeRecentAccounts(state.recentAccounts);
+      renderRecentAccounts();
+    }
+    setAuthError(err.message || '没成');
+  } finally {
+    el.authSubmit.disabled = false;
+    el.authSubmit.textContent = label;
+  }
+}
+
+/** 恢复码展示（注册 / 找回之后那一次） */
+function showRecoveryCode(code) {
+  el.authCodeShown.hidden = false;
+  el.authCodeValue.textContent = formatRecoveryCode(code);
+  el.authActions.hidden = true;
+  el.authForget.hidden = true;
+  el.authSubmit.disabled = true;
+  for (const name of ['name', 'password', 'code', 'new', 'confirm']) {
+    const field = el.authFields[name];
+    if (field) field.hidden = true;
+  }
+  el.authRememberRow.hidden = true;
+  el.authTitle.textContent = '收好这把钥匙';
+}
+
+/**
+ * 换身份之后要做的三件事。
+ *
+ * 「清稿子」那条不是洁癖：编辑器里那份稿子绑的是上一个桶里的记录。
+ * 不清的话，用户接着改一个字 → 自动保存 PATCH → 404（不是他的记录）→
+ * saveDraft 的兜底「重新建一条」把它存到新账号名下 —— 于是「登录之后我的稿子变了主人」。
+ *
+ * 「收起登录弹层」也在这里：人已经登进去了，框还压在页面上、非得手点那个 × 才走，
+ * 是最容易让人以为「没登上」的一种样子（用户报的第二个毛病）。
+ * 只有注册 / 找回要紧接着**显示恢复码**那两处，才传 `keepAuth: true` 让框留着 ——
+ * 恢复码只在这一次的响应里，关早了人就再也看不到了。
+ *
+ * 「好消息走浮层、状态行复位」也是这里的事：录音台下面那行是**「现在在干什么」**的位置
+ *（在开麦克风 / 在转写 / 出错了），一句一次性的「已登录：XXX」摆在那儿会一直跟着页面，
+ * 不刷新不消失（用户报的第三个毛病）。浮层 toast 自己会走，状态行回到出厂那句话。
+ */
+async function afterIdentityChange(user, message, options) {
+  const opt = options || {};
+  state.account = user || null;
+  if (user) {
+    state.recentAccounts = rememberAccount(readRecentAccounts(), user.name);
+    writeRecentAccounts(state.recentAccounts);
+  }
+  paintAccount();
+  // 放在 paintAccount 之后：closeAuth 要把焦点还给「登录」或头像那个按钮，
+  // 而它们谁露出来正是 paintAccount 刚定的。
+  if (!opt.keepAuth) closeAuth();
+  resetDraft();
+  resetDesk();
+  // 换账号这件事用**会自己消失的浮层**说，不占录音台下面那行提示：
+  // 那行是「现在在干什么」的位置，一句一次性的好消息摆在那儿会一直跟着页面
+  //（用户报的：登录之后「已登录：XXX」不刷新就一直挂着）。
+  if (message) toast(message, 'ok');
+  resetNotice();
+  noticeMain('');
+  await refreshHistoryCount();
+  if (state.historyOpen) loadHistory();
+  await refreshLocalCount();
+}
+
+/** 报头上那点东西：没登录是「登录」，登录了是头像 + 名字 */
+function paintAccount() {
+  const user = state.account;
+  el.accountSignin.hidden = Boolean(user);
+  el.accountSelf.hidden = !user;
+  if (user) {
+    paintAvatar(el.accountAvatar, user);
+    el.accountName.textContent = user.name;
+    el.accountMenuHead.textContent = `已登录：${user.name}`;
+  }
+  renderClaimItem();
+}
+
+/** 菜单里那条「把本地的 N 条认领过来」：只有登录了、本地还有东西才出现 */
+function renderClaimItem() {
+  const show = Boolean(state.account) && state.localCount > 0;
+  el.accountClaim.hidden = !show;
+  el.accountClaim.textContent = show ? `把本地的 ${state.localCount} 条留档认领过来` : '';
+}
+
+async function refreshLocalCount() {
+  try {
+    const me = await api.authMe();
+    state.localCount = Number(me.localCount) || 0;
+    if (me.user && !state.account) {
+      // 别的地方登录过了（另一个标签页 / 刷新）：这里跟上
+      state.account = me.user;
+    }
+    if (!me.user && state.account) state.account = null;
+    paintAccount();
+  } catch {
+    /* 数不出来不算事 */
+  }
+}
+
+function toggleAccountMenu(force) {
+  const open = force === undefined ? el.accountMenu.hidden : Boolean(force);
+  el.accountMenu.hidden = !open;
+  el.accountSelf.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open) refreshLocalCount();
+}
+
+async function logoutAccount() {
+  try {
+    await api.logout();
+  } catch {
+    /* 退出失败也照样把界面切回未登录 —— Cookie 已经由服务端清掉了 */
+  }
+  toggleAccountMenu(false);
+  await afterIdentityChange(null, '退出登录了。回到本地模式：留档存在 local 那一桶。');
+}
+
+async function claimLocalRecords() {
+  toggleAccountMenu(false);
+  try {
+    const out = await api.claimLocal();
+    toast(out.moved ? `认领了 ${out.moved} 条到「${state.account.name}」名下` : '本地没有可认领的留档', '', 3600);
+    await refreshLocalCount();
+    await refreshHistoryCount();
+    if (state.historyOpen) loadHistory();
+  } catch (err) {
+    toast(err.message, 'error', 4200);
+  }
+}
+
 /* ── 音频文件上传 ───────────────────────────────────────── */
 function pickFile() {
   el.fileInput.click();
@@ -1753,6 +2122,63 @@ function bind() {
   el.scrim.addEventListener('click', closeHistory);
   el.historyList.addEventListener('click', onHistoryClick);
 
+  /* ── 账号 ── */
+  el.accountSignin.addEventListener('click', () => openAuth('login'));
+  el.accountSelf.addEventListener('click', () => toggleAccountMenu());
+  el.accountRename.addEventListener('click', () => {
+    toggleAccountMenu(false);
+    openAuth('name');
+  });
+  el.accountPassword.addEventListener('click', () => {
+    toggleAccountMenu(false);
+    openAuth('password');
+  });
+  el.accountClaim.addEventListener('click', claimLocalRecords);
+  el.accountLogout.addEventListener('click', logoutAccount);
+
+  el.authClose.addEventListener('click', closeAuth);
+  el.authCancel.addEventListener('click', closeAuth);
+  el.authScrim.addEventListener('click', closeAuth);
+  el.authSubmit.addEventListener('click', submitAuth);
+  el.authTabs.addEventListener('click', (ev) => {
+    const tab = ev.target.closest('.auth__tab');
+    if (tab && tab.dataset.mode) openAuth(tab.dataset.mode);
+  });
+  el.authForget.addEventListener('click', () => openAuth('recover'));
+  el.authCodeCopy.addEventListener('click', async () => {
+    const ok = await copyText(el.authCodeValue.textContent);
+    toast(ok ? '恢复码已复制' : '这个环境不让复制，手动选中再 Ctrl+C 吧', ok ? '' : 'error');
+  });
+  el.authCodeDone.addEventListener('click', () => {
+    // 恢复码只显示这一次：点了「抄好了」就关掉，别再摆在那儿
+    el.authCodeShown.hidden = true;
+    el.authActions.hidden = false;
+    closeAuth();
+    toast('恢复码只显示这一次 —— 没抄下来的话，得重新生成', '', 3600);
+  });
+  // 输入时：清掉上一次的报错 + 更新密码强度提示 + 名字框下面那几个「最近登录过」
+  for (const name of ['name', 'password', 'code', 'new', 'confirm']) {
+    const input = name === 'name' ? el.authName : el.authInputs[name];
+    if (!input) continue;
+    input.addEventListener('input', () => {
+      setAuthError('');
+      updateAuthHint();
+      if (name === 'name' && state.authMode === 'login') renderRecentAccounts();
+    });
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        submitAuth();
+      }
+    });
+  }
+  // 点菜单外面就收起来
+  document.addEventListener('click', (ev) => {
+    if (el.accountMenu.hidden) return;
+    if (el.account && el.account.contains(ev.target)) return;
+    toggleAccountMenu(false);
+  });
+
   el.historySearch.addEventListener('input', () => {
     if (state.searchTimer) clearTimeout(state.searchTimer);
     state.searchTimer = setTimeout(loadHistory, 240);
@@ -1806,9 +2232,16 @@ function bind() {
   });
 
   document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && state.historyOpen) {
-      closeHistory();
-      return;
+    if (ev.key === 'Escape') {
+      // 弹层在最上面：先关它，再关抽屉
+      if (!el.authOverlay.hidden) {
+        closeAuth();
+        return;
+      }
+      if (state.historyOpen) {
+        closeHistory();
+        return;
+      }
     }
     // Ctrl+M 起停录音（M = microphone）。和输入框里的快捷键不冲突
     if ((ev.ctrlKey || ev.metaKey) && (ev.key === 'm' || ev.key === 'M')) {
@@ -1874,6 +2307,7 @@ function cacheEls() {
     livebarTag: $('livebar-tag'),
     liveText: $('live-text'),
     // 页签与四个新面板
+    account: $('account'),
     tabs: Array.from(document.querySelectorAll('.tab')),
     tabBar: document.querySelector('.tabs'),
     translateTo: $('translate-to'),
@@ -1896,7 +2330,60 @@ function cacheEls() {
     subtitleNote: $('subtitle-note'),
     subtitleSrt: $('subtitle-srt'),
     subtitleVtt: $('subtitle-vtt'),
+    // 账号（报头）
+    accountSignin: $('account-signin'),
+    accountSelf: $('account-self'),
+    accountAvatar: $('account-avatar'),
+    accountName: $('account-name'),
+    accountMenu: $('account-menu'),
+    accountMenuHead: $('account-menu-head'),
+    accountRename: $('account-rename'),
+    accountPassword: $('account-password'),
+    accountClaim: $('account-claim'),
+    accountLogout: $('account-logout'),
+    // 登录弹层
+    authOverlay: $('auth-overlay'),
+    authScrim: $('auth-scrim'),
+    authTitle: $('auth-title'),
+    authClose: $('auth-close'),
+    authTabs: document.querySelector('.auth__tabs'),
+    authTabs_: Array.from(document.querySelectorAll('.auth__tab')),
+    authBody: $('auth-body'),
+    authName: $('auth-name'),
+    authNameLabel: $('auth-name-label'),
+    authPasswordLabel: $('auth-password-label'),
+    authRecent: $('auth-recent'),
+    authCodeShown: $('auth-code-shown'),
+    authCodeValue: $('auth-code-value'),
+    authCodeCopy: $('auth-code-copy'),
+    authCodeDone: $('auth-code-done'),
+    authRemember: $('auth-remember'),
+    authRememberRow: $('auth-remember-row'),
+    authError: $('auth-error'),
+    authHint: $('auth-hint'),
+    authActions: $('auth-actions'),
+    authSubmit: $('auth-submit'),
+    authCancel: $('auth-cancel'),
+    authForgot: $('auth-forgot'),
+    authForget: $('auth-forget'),
   });
+  // 弹层里的字段与输入框按名字存一份：露出哪几个、清空哪几个都是按名字走的
+  el.authFields = {
+    name: $('auth-name-field'),
+    password: $('auth-password-field'),
+    code: $('auth-code-field'),
+    new: $('auth-new-field'),
+    confirm: $('auth-confirm-field'),
+  };
+  el.authInputs = {
+    password: $('auth-password'),
+    code: $('auth-code'),
+    new: $('auth-new'),
+    confirm: $('auth-confirm'),
+  };
+  // 录音台下面那行提示的「出厂文字」（在 index.html 里写死的）：
+  // 换账号那几句说完之后要回到它，见 resetNotice。只读一次，别在 JS 里再抄一份。
+  el.recHintHome = el.recHint.textContent.replace(/\s+/g, ' ').trim();
 }
 
 async function init() {
@@ -1916,6 +2403,7 @@ async function init() {
     fillLanguages(languages);
     fillTranslateTargets(targets || languages.filter((l) => l.code));
     await loadModels();
+    await loadAccount();
     await refreshHistoryCount();
   } catch (err) {
     notice(`连不上本地服务（${err.message}）。确认 node server.js 还开着。`, 'error');
@@ -1935,6 +2423,27 @@ async function init() {
   switchTab('text');
   renderAllPanes();
   el.editor.disabled = false;
+}
+
+/**
+ * 开局问一次「现在是谁」。
+ * 没登录也回 200（user: null）—— 那不是错误，是本地模式，界面照常能用。
+ */
+async function loadAccount() {
+  try {
+    const me = await api.authMe();
+    state.account = me.user || null;
+    state.localCount = Number(me.localCount) || 0;
+    state.registerOpen = me.registerOpen !== false;
+    state.registerClosedMessage = me.authError || '';
+    if (me.authBroken) {
+      notice('账号文件读不了：登录 / 注册暂时停用，转写照常。', 'warn');
+    }
+  } catch {
+    // 账号那几条路挂了不该把整个页面拖下水
+    state.account = null;
+  }
+  paintAccount();
 }
 
 /** 翻译的目标语言下拉框（和识别语言同一张表，去掉「自动检测」） */

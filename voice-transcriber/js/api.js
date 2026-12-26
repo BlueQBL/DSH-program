@@ -24,7 +24,9 @@ async function unwrap(res) {
 }
 
 async function getJson(path) {
-  const res = await fetch(path, { headers: { accept: 'application/json' } });
+  // credentials: 'same-origin' 会把那张 HttpOnly 的会话 Cookie 带上。
+  // 页面脚本读不到它（HttpOnly），也不该读到 —— 这里只是让浏览器把它发出去。
+  const res = await fetch(path, { headers: { accept: 'application/json' }, credentials: 'same-origin' });
   return unwrap(res);
 }
 
@@ -32,6 +34,7 @@ async function sendJson(method, path, body) {
   const res = await fetch(path, {
     method,
     headers: { 'content-type': 'application/json', accept: 'application/json' },
+    credentials: 'same-origin',
     body: JSON.stringify(body || {}),
   });
   return unwrap(res);
@@ -70,7 +73,7 @@ export const api = {
     if (input.durationSec) form.append('durationSec', String(input.durationSec));
     if (input.source) form.append('source', input.source);
     if (input.stream) form.append('stream', '1');
-    const res = await fetch('/api/transcribe', { method: 'POST', body: form });
+    const res = await fetch('/api/transcribe', { method: 'POST', body: form, credentials: 'same-origin' });
     return unwrap(res);
   },
 
@@ -120,4 +123,28 @@ export const api = {
     if (options.language) params.set('language', options.language);
     return `/api/history/export?${params.toString()}`;
   },
+
+  /* ── 账号 ──────────────────────────────────────────────────
+   *
+   * 登录是**可选**的：不登录就用「本地模式」，留档写在 local 那一桶。
+   * 这些接口的地址都过一遍 wiring.test.js（「api.js 打的每条接口，server.js 里都有路由」）。
+   */
+  authMe: () => getJson('/api/auth/me'),
+
+  register: (input) => sendJson('POST', '/api/auth/register', input),
+
+  login: (input) => sendJson('POST', '/api/auth/login', input),
+
+  logout: () => sendJson('POST', '/api/auth/logout', {}),
+
+  /** 改名字：名字不是凭证，服务端不会把别的设备踢下线 */
+  renameAccount: (name) => sendJson('POST', '/api/auth/name', { name }),
+
+  changePassword: (input) => sendJson('POST', '/api/auth/password', input),
+
+  /** 用恢复码重置密码（忘了密码时的正路） */
+  recoverAccount: (input) => sendJson('POST', '/api/auth/recover', input),
+
+  /** 把「没登录时录的」那些留档认领到当前账号名下 */
+  claimLocal: () => sendJson('POST', '/api/auth/claim', {}),
 };

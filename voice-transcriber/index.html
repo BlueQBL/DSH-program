@@ -43,6 +43,29 @@
     <button type="button" class="ghost-btn" id="open-history" aria-haspopup="dialog">
       留档<span class="ghost-btn__count" id="history-count">0</span>
     </button>
+
+    <span class="masthead__sep" aria-hidden="true"></span>
+
+    <!--
+      账号：**可选**。没登录就是「登录」两个字；登录之后变成头像 + 名字，
+      点一下出来菜单（改名字 / 改密码 / 认领本地留档 / 退出）。
+      不登录也能用整个工具 —— 留档写在 local 那一桶里，见 README 的第 7 节。
+    -->
+    <div class="account" id="account">
+      <button type="button" class="account__signin" id="account-signin" aria-haspopup="dialog"
+        title="登录之后留档按人分开存；不登录也能用（留档存在本地）">登录</button>
+      <button type="button" class="account__self" id="account-self" aria-haspopup="menu" aria-expanded="false" hidden>
+        <span class="avatar" id="account-avatar"><span class="avatar__text"></span></span>
+        <span class="account__name" id="account-name"></span>
+      </button>
+      <div class="account-menu" id="account-menu" role="menu" hidden>
+        <p class="account-menu__head" id="account-menu-head"></p>
+        <button type="button" class="account-menu__item" id="account-rename" role="menuitem">改名字…</button>
+        <button type="button" class="account-menu__item" id="account-password" role="menuitem">改密码…</button>
+        <button type="button" class="account-menu__item" id="account-claim" role="menuitem" hidden></button>
+        <button type="button" class="account-menu__item account-menu__item--danger" id="account-logout" role="menuitem">退出登录</button>
+      </div>
+    </div>
   </div>
 </header>
 
@@ -280,6 +303,86 @@
 
   <div class="drawer__body" id="history-list"></div>
 </aside>
+
+<!-- ── 登录 / 注册 / 找回 ─────────────────────────────────── -->
+<div class="scrim" id="auth-scrim" hidden></div>
+<div class="auth" id="auth-overlay" role="dialog" aria-modal="true" aria-labelledby="auth-title" hidden>
+  <header class="auth__head">
+    <h2 class="auth__title" id="auth-title">登录</h2>
+    <button type="button" class="icon-btn" id="auth-close" aria-label="关闭登录">×</button>
+  </header>
+
+  <div class="auth__tabs" role="tablist" aria-label="登录还是注册">
+    <button type="button" class="auth__tab" id="auth-tab-login" role="tab" aria-selected="true" data-mode="login">登录</button>
+    <button type="button" class="auth__tab" id="auth-tab-register" role="tab" aria-selected="false" data-mode="register">注册</button>
+  </div>
+
+  <p class="auth__body" id="auth-body"></p>
+
+  <label class="auth__field" id="auth-name-field">
+    <span class="auth__label" id="auth-name-label">名字</span>
+    <input class="input" type="text" id="auth-name" autocomplete="username" maxlength="20"
+      placeholder="2-20 个字：中文 / 字母 / 数字 / 下划线">
+  </label>
+
+  <div class="auth__recent" id="auth-recent" role="group" aria-label="最近登录过的账号" hidden></div>
+
+  <label class="auth__field" id="auth-password-field">
+    <span class="auth__label" id="auth-password-label">密码</span>
+    <input class="input" type="password" id="auth-password" autocomplete="current-password" maxlength="200">
+  </label>
+
+  <label class="auth__field" id="auth-code-field" hidden>
+    <span class="auth__label" id="auth-code-label">恢复码</span>
+    <input class="input" type="text" id="auth-code" autocomplete="off" maxlength="24"
+      placeholder="ABCD-EFGH-JKMN（大小写、横线都不计较）">
+  </label>
+
+  <label class="auth__field" id="auth-new-field" hidden>
+    <span class="auth__label" id="auth-new-label">新密码</span>
+    <input class="input" type="password" id="auth-new" autocomplete="new-password" maxlength="200"
+      placeholder="至少 8 位">
+  </label>
+
+  <label class="auth__field" id="auth-confirm-field" hidden>
+    <span class="auth__label" id="auth-confirm-label">再输一遍</span>
+    <input class="input" type="password" id="auth-confirm" autocomplete="new-password" maxlength="200">
+  </label>
+
+  <!-- 恢复码只显示这一次（服务端只存哈希，事后找不回来） -->
+  <div class="auth__code" id="auth-code-shown" hidden>
+    <p class="auth__code-title" id="auth-code-title">这把钥匙只显示这一次</p>
+    <p class="auth__code-value" id="auth-code-value"></p>
+    <p class="auth__code-hint">
+      抄下来收好。忘了密码的时候，用它 + 新密码就能自助重来。
+      服务端只存它的哈希，**事后没人能帮你找回**。
+    </p>
+    <div class="auth__actions">
+      <button type="button" class="btn btn--ghost" id="auth-code-copy">复制恢复码</button>
+      <button type="button" class="btn btn--primary" id="auth-code-done">抄好了</button>
+    </div>
+  </div>
+
+  <label class="auth__remember" id="auth-remember-row">
+    <input type="checkbox" id="auth-remember" checked>
+    <span>记住我（30 天内不用再登）</span>
+  </label>
+
+  <p class="auth__error" id="auth-error" role="alert" hidden></p>
+  <p class="auth__hint" id="auth-hint"></p>
+
+  <div class="auth__actions" id="auth-actions">
+    <button type="button" class="btn btn--primary" id="auth-submit">登录</button>
+    <button type="button" class="btn btn--ghost" id="auth-cancel">取消</button>
+  </div>
+
+  <p class="auth__forgot" id="auth-forgot">
+    忘了密码？<button type="button" class="link-btn" id="auth-forget">用恢复码重置</button>
+  </p>
+  <p class="auth__note">
+    不登录也能用：录音、转写、留档、导出全都在，只是留档存在「本地」这一桶里。
+  </p>
+</div>
 
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 

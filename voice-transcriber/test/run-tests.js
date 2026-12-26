@@ -41,6 +41,12 @@ for (const file of files) {
       AI_CHAT_MODEL: '',
       AI_CHAT_TRIES: '',
       AI_CHAT_TIMEOUT_MS: '',
+      // 账号那几项也要摘干净：这台机器上要是设了 VT_ALLOW_REGISTER=0，
+      // 注册相关的测试会莫名其妙全红（而那不是代码的问题）
+      VT_AUTH_SECRET: '',
+      VT_AUTH_SECRET_FILE: '',
+      VT_USERS_FILE: '',
+      VT_ALLOW_REGISTER: '',
     }),
   });
   if (out.status !== 0) failed += 1;

@@ -20,9 +20,11 @@
     "test:speakers": "node test/speakers.test.js",
     "test:server": "node test/server.test.js",
     "test:offline": "node test/offline-server.test.js",
+    "test:auth": "node test/auth.test.js",
     "test:wiring": "node test/wiring.test.js",
     "check:live": "node scripts/check-live.js",
     "fake:upstream": "node scripts/fake-upstream.js",
+    "reset-password": "node scripts/reset-password.js",
     "shot": "node scripts/capture.js"
   },
   "engines": {

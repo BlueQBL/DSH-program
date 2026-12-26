@@ -9,12 +9,27 @@
  * 也就没法判断是哪句听错了。
  *
  * 「一条记录长什么样」不在这里定义，全部来自 lib/record.js。
+ *
+ * ── 主人（owner）：这是加账号之后的那条线 ─────────────────────────
+ *
+ * 每条留档记着**它是谁写的** —— 登录后是账号 id，没登录是 'local'。
+ *
+ * `server.js` **一律走 `store.scope(owner)`**，不许直接调根上的方法。
+ * 为什么：把「只看自己的」写进那一层的每一个方法里，跨账号看到别人的留档就
+ * 不是「靠每个接口记得传 owner」，而是**根本拿不到**。
+ * `test/wiring.test.js` 里有一条静态断言盯着这件事（server.js 里不许出现 history.xxx）。
+ *
+ * 根上的方法（list / get / create …）看的是**所有桶**，只给测试和本机巡检用。
  */
 'use strict';
 
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const Record = require('./record.js');
+
+const { LOCAL_OWNER, normalizeOwner } = Record;
+/** 这条记录归谁（老记录没有 owner 字段时按 'local' 算） */
+const ownerOf = (record) => normalizeOwner(record && record.owner);
 
 /** 清空 .tmp 残留：进程被强杀时可能留下半截文件 */
 async function sweepTemp(dir) {
@@ -81,13 +96,17 @@ function createStore(options) {
     return Record.sortByUpdated(list);
   }
 
-  /** 超出上限时从最旧的开始清，星标的一律留住；连录音一起删 */
-  async function trim() {
-    const excess = index.size - Record.LIMITS.records;
+  /**
+   * 超出上限时从最旧的开始清，星标的一律留住；连录音一起删。
+   *
+   * **按主人各算各的**：整机一个额度的话，一个人狂存 400 条就能把别人最老的记录挤掉。
+   */
+  async function trim(owner) {
+    const key = normalizeOwner(owner);
+    const rows = sorted().filter((r) => ownerOf(r) === key);
+    const excess = rows.length - Record.LIMITS.records;
     if (excess <= 0) return 0;
-    const victims = sorted()
-      .filter((r) => !r.starred)
-      .slice(-excess);
+    const victims = rows.filter((r) => !r.starred).slice(-excess);
     for (const r of victims) {
       index.delete(r.id);
       await fsp.rm(fileOf(r.id), { force: true }).catch(() => {});
@@ -144,11 +163,13 @@ function createStore(options) {
     return Array.from(out.entries()).map(([code, count]) => ({ code, count }));
   }
 
-  async function createRecord(raw) {
+  async function createRecord(raw, owner) {
     const record = Record.normalizeRecord(raw);
     if (!record.text.trim()) throw new Error('没有可保存的转写内容');
+    // 主人以调用方给的为准：**客户端带来的 owner 字段一律不听**
+    record.owner = normalizeOwner(owner === undefined ? (raw && raw.owner) : owner);
     await save(record);
-    await trim();
+    await trim(record.owner);
     return record;
   }
 
@@ -232,10 +253,163 @@ function createStore(options) {
     }
   }
 
+  /** 删掉一批记录（连它们的录音）—— clear 和 trim 共用 */
+  async function removeMany(rows) {
+    await Promise.all(
+      rows.map(async (r) => {
+        index.delete(r.id);
+        await fsp.rm(fileOf(r.id), { force: true }).catch(() => {});
+        if (r.audio && r.audio.file) {
+          await fsp.rm(path.join(audioDir, r.audio.file), { force: true }).catch(() => {});
+        }
+      })
+    );
+    return rows.length;
+  }
+
+  /**
+   * 把录音目录扫一遍，删掉**没有挂在任何记录上**的音频。
+   *
+   * 为什么还要扫：中途崩过、老版本留下的那种「孤儿音频」，用户点了「清空」就该是真的清空 ——
+   * 不然磁盘上还躺着几百兆录音，谁也不知道。
+   *
+   * 注意是「没挂在任何记录上」，**不是「目录里的全删」**：
+   * 加账号之后 clear() 只清自己那一桶，照旧「全删」的话，
+   * 一个人点清空就把别人的录音文件删了（记录还在、录音没了）。
+   */
+  async function sweepOrphanAudio() {
+    const inUse = new Set();
+    for (const r of index.values()) {
+      if (r.audio && r.audio.file) inUse.add(r.audio.file);
+    }
+    try {
+      const names = await fsp.readdir(audioDir);
+      await Promise.all(
+        names
+          .filter((n) => !n.endsWith('.tmp') && !inUse.has(n))
+          .map((n) => fsp.rm(path.join(audioDir, n), { force: true }).catch(() => {}))
+      );
+    } catch {
+      /* 目录不在就算了 */
+    }
+  }
+
+  /**
+   * 按主人取用留档的**唯一入口**。
+   *
+   * 每个方法都只认自己这一桶 —— 这样「跨账号看到别人的留档」不是靠每个接口记得传 owner，
+   * 而是根本拿不到。返回值的形状和根上的方法一致（server.js 只调这一份）。
+   */
+  function scope(rawOwner) {
+    const owner = normalizeOwner(rawOwner);
+    const mine = () => Array.from(index.values()).filter((r) => ownerOf(r) === owner);
+    const reachable = (id) => {
+      const record = index.get(String(id));
+      return record && ownerOf(record) === owner ? record : null;
+    };
+
+    return {
+      owner,
+
+      async list(opts) {
+        await ready();
+        const rows = mine();
+        return Object.assign(pageOf(rows, opts), { languages: languageCounts(rows) });
+      },
+
+      async get(id) {
+        await ready();
+        return reachable(id);
+      },
+
+      async create(raw) {
+        await ready();
+        return createRecord(raw, owner);
+      },
+
+      async update(id, patch) {
+        await ready();
+        if (!reachable(id)) return null;
+        return updateRecord(id, patch);
+      },
+
+      async remove(id) {
+        await ready();
+        if (!reachable(id)) return false;
+        return removeRecord(id);
+      },
+
+      async removeAudio(id) {
+        await ready();
+        if (!reachable(id)) return null;
+        return removeAudio(id);
+      },
+
+      /** 这桶里的录音文件路径（先过所有权，拿不到别人的） */
+      async audioPath(id) {
+        await ready();
+        if (!reachable(id)) return '';
+        return audioPath(id);
+      },
+
+      /** 存原始录音（文件名按记录 id 起；此刻记录还没建，所以这一步不过所有权） */
+      saveAudio,
+
+      async clear() {
+        await ready();
+        const removed = await removeMany(mine());
+        await sweepOrphanAudio();
+        return removed;
+      },
+
+      async count() {
+        await ready();
+        return mine().length;
+      },
+
+      async exportAll(format, opts) {
+        await ready();
+        const rows = sorted(mine()).filter((r) => Record.matches(r, opts || {}));
+        return Record.exportBundle(rows, format);
+      },
+
+      /**
+       * 把「没登录时录的」那些留档认领过来。
+       *
+       * 登录之后界面上那句「本地还有 N 条」点一下就走这里。
+       * 只在**已经登录**时可用：owner 是 local 的话认领等于原地打转。
+       * 认领是显式动作、只动这一桶的归属，不删不改别人的东西。
+       */
+      async claimLocal() {
+        await ready();
+        if (owner === LOCAL_OWNER) return 0;
+        const rows = Array.from(index.values()).filter((r) => ownerOf(r) === LOCAL_OWNER);
+        for (const record of rows) {
+          record.owner = owner;
+          await save(record);
+        }
+        if (rows.length) await trim(owner);
+        return rows.length;
+      },
+    };
+  }
+
   return {
     dir,
     audioDir,
     ready,
+    scope,
+
+    /** 每个主人各有多少条（本机巡检 / 命令行用；**不挂接口**，那等于给别人一份名录） */
+    async owners() {
+      await ready();
+      const out = {};
+      for (const r of index.values()) {
+        const key = ownerOf(r);
+        out[key] = (out[key] || 0) + 1;
+      }
+      return out;
+    },
 
     async list(opts) {
       await ready();
@@ -270,27 +444,9 @@ function createStore(options) {
 
     async clear() {
       await ready();
-      const rows = Array.from(index.values());
-      index.clear();
-      await Promise.all(
-        rows.map(async (r) => {
-          await fsp.rm(fileOf(r.id), { force: true }).catch(() => {});
-          if (r.audio && r.audio.file) await fsp.rm(path.join(audioDir, r.audio.file), { force: true }).catch(() => {});
-        })
-      );
-      // 顺手把录音目录扫一遍：万一有一份音频没挂在任何记录上（中途崩过、或者老版本留下的），
-      // 用户点了「清空」就该是真的清空 —— 不然磁盘上还躺着几百兆录音，谁也不知道
-      try {
-        const names = await fsp.readdir(audioDir);
-        await Promise.all(
-          names
-            .filter((n) => !n.endsWith('.tmp'))
-            .map((n) => fsp.rm(path.join(audioDir, n), { force: true }).catch(() => {}))
-        );
-      } catch {
-        /* 目录不在就算了 */
-      }
-      return rows.length;
+      const removed = await removeMany(Array.from(index.values()));
+      await sweepOrphanAudio();
+      return removed;
     },
 
     async count() {

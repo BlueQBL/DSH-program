@@ -346,6 +346,144 @@ const Record = require('../lib/record.js');
     eq(json[0].translation.to, 'en', 'json 导出是最全的（整条记录都在）');
   });
 
+  await group('按主人分桶：scope() 是唯一的入口，跨桶拿不到东西', async () => {
+    const store = Store.createStore({ dir: path.join(dir, 'own'), audioDir: path.join(dir, 'own-audio') });
+    // 「主人」由调用方给，**客户端带来的 owner 字段一律不听**
+    const a = await store.scope('u_alice').create({ text: 'alice 的稿子', owner: 'u_bob' });
+    eq(a.owner, 'u_alice', '主人以调用方给的为准（请求体里那个不看）');
+    await store.scope('u_bob').create({ text: 'bob 的稿子' });
+    await store.scope('local').create({ text: '没登录时录的' });
+
+    // 各看各的
+    eq((await store.scope('u_alice').list()).total, 1, 'alice 只看得到自己的 1 条');
+    eq((await store.scope('u_bob').list()).total, 1, 'bob 只看得到自己的 1 条');
+    eq((await store.scope('local').list()).total, 1, '本地那一桶也是 1 条');
+    eq((await store.scope('u_alice').list()).items[0].title, 'alice 的稿子', '看到的是自己的那条');
+    eq((await store.list()).total, 3, '根上的 list 看的是**所有桶**（只给测试 / 巡检用）');
+    eq(await store.scope('u_carol').count(), 0, '没录过的人看到 0 条（不是报错）');
+
+    // 拿别人的 id 直接问：一律取不到
+    eq(await store.scope('u_bob').get(a.id), null, '**别人的 id 取不到**');
+    eq(await store.scope('u_bob').update(a.id, { text: '篡改' }), null, '改不了别人的');
+    eq(await store.scope('u_bob').remove(a.id), false, '删不了别人的');
+    eq(await store.scope('u_bob').removeAudio(a.id), null, '删不了别人的录音');
+    eq(await store.scope('u_bob').audioPath(a.id), '', '拿不到别人的录音路径');
+    eq((await store.scope('u_alice').get(a.id)).text, 'alice 的稿子', '经过上面那一串，alice 那条一点没动');
+
+    // 导出也跟着分桶
+    has((await store.scope('u_alice').exportAll('md')).body, 'alice 的稿子', 'alice 的导出里有自己的');
+    not((await store.scope('u_alice').exportAll('md')).body.includes('bob'), '**导不出别人的**');
+
+    // 清空只清自己那一桶
+    eq(await store.scope('u_bob').clear(), 1, 'bob 清掉自己那 1 条');
+    eq(await store.scope('u_alice').count(), 1, 'alice 的还在');
+    eq(await store.scope('local').count(), 1, '本地那桶也还在');
+  });
+
+  await group('录的音频也跟着分桶：清空自己那桶不许动别人的录音', async () => {
+    const store = Store.createStore({ dir: path.join(dir, 'own2'), audioDir: path.join(dir, 'own2-audio') });
+    const wav = Buffer.from('RIFF....WAVEfake-audio-bytes');
+    const mine = await store.scope('u_alice').create({ text: 'alice 带录音', durationSec: 2 });
+    const saved = await store.saveAudio(mine.id, wav, 'wav');
+    await store.scope('u_alice').update(mine.id, {});
+    // 直接把 audio 挂上去（正常是服务器建记录前就存好音频）
+    const full = await store.scope('u_alice').get(mine.id);
+    full.audio = { file: saved.file, bytes: saved.bytes, mime: 'audio/wav', format: 'wav' };
+    await store.update(mine.id, {});
+    await store.scope('u_bob').create({ text: 'bob 的稿子' });
+
+    ok(await store.scope('u_alice').audioPath(mine.id), 'alice 取得到自己的录音路径');
+    eq(await store.scope('u_bob').clear(), 1, 'bob 清空自己那桶');
+    // 关键：清空会扫一遍「没挂在任何记录上的音频」—— 但 alice 那份还挂在她的记录上，**不许删**
+    ok(await store.scope('u_alice').audioPath(mine.id), '**alice 的录音文件还在**（bob 清空没把它扫走）');
+    eq(await store.scope('u_alice').clear(), 1, 'alice 再清自己那桶');
+    eq(await store.scope('u_alice').audioPath(mine.id), '', '自己的清完之后录音也该没了');
+  });
+
+  await group('条数上限按主人各算各的（一个人存满不该挤掉别人的）', async () => {
+    const store = Store.createStore({ dir: path.join(dir, 'own3'), audioDir: path.join(dir, 'own3-audio') });
+    const real = Record.LIMITS.records;
+    eq(real, 400, '上限是 400（README 里写的就是这个数）');
+    try {
+      // 不真存 400 条（太慢）：把上限临时调成 3，把「裁剪」这件事真触发一次。
+      // trim 是每次 create 之后跑的，所以这条测试验的是**真路径**，不是「按桶计数」这种表面现象。
+      Record.LIMITS.records = 3;
+      // 时间戳自己给：机器快的时候这四条会落在同一毫秒里，
+      // 「谁是最旧的」就只能靠时序猜 —— 这一条测的应该是裁剪规矩，不该是一场和时钟的赛跑。
+      const when = (n) => `2020-01-0${n}T00:00:00.000Z`;
+      await store.scope('local').create({ text: '本地一', createdAt: when(1) });
+      await store.scope('local').create({ text: '本地二', createdAt: when(2) });
+      for (const i of [1, 2, 3, 4]) await store.scope('u_alice').create({ text: `alice-${i}`, createdAt: when(i) });
+
+      eq(await store.scope('u_alice').count(), 3, 'alice 被裁到上限 3 条');
+      eq(await store.scope('local').count(), 2, '**本地那 2 条一条都没动**（被挤掉的只有 alice 自己的）');
+      const aliceTitles = (await store.scope('u_alice').list()).items.map((i) => i.title);
+      not(aliceTitles.includes('alice-1'), `最旧的那条被清掉了（现在剩：${aliceTitles.join(' / ')}）`);
+      ok(aliceTitles.includes('alice-4'), '最新的那条还在');
+
+      // 星标的一律留住
+      const starred = await store.scope('u_alice').create({ text: 'alice-starred', createdAt: when(5) });
+      await store.scope('u_alice').update(starred.id, { starred: true });
+      await store.scope('u_alice').create({ text: 'alice-6', createdAt: when(6) });
+      ok((await store.scope('u_alice').get(starred.id)), '星标的那条没被裁掉');
+    } finally {
+      Record.LIMITS.records = real;
+    }
+    eq(Record.LIMITS.records, 400, '上限还原了（别把别人的测试带歪）');
+  });
+
+  await group('同一毫秒里存下来的两条：排序要幂等（不然裁剪会删错人）', async () => {
+    // 这个坑是测试自己撞出来的：机器快的时候连着存四条会落在同一毫秒，
+    // 「谁是最旧的」于是变成看排序的实现细节 —— 而 trim 正是拿排完的尾巴当最旧的删。
+    // 判据改成 id（自带时间戳）之后，同一个集合怎么排都是同一个结果。
+    const same = '2020-03-03T00:00:00.000Z';
+    const older = { id: 'v_k0001_zzzz', updatedAt: same, text: '甲' };
+    const newer = { id: 'v_k0001_aaaa', updatedAt: same, text: '乙' };
+    const once = Record.sortByUpdated([older, newer]).map((r) => r.id);
+    const flipped = Record.sortByUpdated([newer, older]).map((r) => r.id);
+    eq(once, flipped, '进来的顺序不该影响结果');
+    eq(
+      Record.sortByUpdated(Record.sortByUpdated([older, newer])).map((r) => r.id),
+      once,
+      '排两遍还是同一个顺序（幂等）'
+    );
+    // 时间戳不同的时候，判据仍然是时间（id 只在打平时才轮得上）
+    const olderDay = { id: 'v_k0000_zzzz', updatedAt: '2020-03-02T00:00:00.000Z', text: '丙' };
+    eq(
+      Record.sortByUpdated([olderDay, older, newer]).map((r) => r.text),
+      ['甲', '乙', '丙'],
+      'updatedAt 是第一判据：新的在前'
+    );
+  });
+
+  await group('owners()：每个主人各有多少条（只给巡检和命令行，不挂接口）', async () => {
+    const store = Store.createStore({ dir: path.join(dir, 'own3b'), audioDir: path.join(dir, 'own3b-audio') });
+    await store.scope('local').create({ text: '本地一' });
+    await store.scope('u_alice').create({ text: 'alice 一' });
+    await store.scope('u_alice').create({ text: 'alice 二' });
+    const owners = await store.owners();
+    eq(owners.local, 1, 'local 有 1 条');
+    eq(owners.u_alice, 2, 'alice 有 2 条');
+    eq(Object.keys(owners).length, 2, '没有多余的空桶');
+  });
+
+  await group('把本地留档认领过来（登录之后那句「本地还有 N 条」）', async () => {
+    const store = Store.createStore({ dir: path.join(dir, 'own4'), audioDir: path.join(dir, 'own4-audio') });
+    await store.scope('local').create({ text: '本地一' });
+    await store.scope('local').create({ text: '本地二' });
+    await store.scope('u_alice').create({ text: 'alice 自己的' });
+
+    eq(await store.scope('u_alice').claimLocal(), 2, '认领了 2 条');
+    eq(await store.scope('u_alice').count(), 3, 'alice 现在有 3 条（自己的 + 认领的）');
+    eq(await store.scope('local').count(), 0, '本地桶空了');
+    eq(await store.scope('u_bob').count(), 0, '**bob 什么都没多**（认领不是「谁都能拿」）');
+
+    // 没登录的时候认领等于原地打转
+    eq(await store.scope('local').claimLocal(), 0, 'owner 是 local 时认领回 0');
+    // 已经认领过再来一次
+    eq(await store.scope('u_alice').claimLocal(), 0, '本地已经空了，再认领也是 0');
+  });
+
   await group('模型状态记忆（落盘那份）', async () => {
     const file = path.join(dir, 'model-status.json');
     const s1 = await Store.createModelStatusStore({ file });

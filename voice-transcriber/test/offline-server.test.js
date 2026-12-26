@@ -28,6 +28,8 @@ const Audio = require('../lib/audio.js');
   delete process.env.OPENAI_API_KEY;
   delete process.env.DEEPSEEK_API_KEY;
   delete process.env.AI_BASE_URL;
+  // 账号文件故意写坏一份：**读不了账号不许把服务拖垮**，也不许把已有账号当成空
+  await fsp.writeFile(path.join(dataDir, 'users.json'), '{ 这不是 JSON', 'utf8');
 
   const Server = require('../server.js');
   const started = await Server.start({ port: 0, banner: false, probe: false });
@@ -114,6 +116,42 @@ const Audio = require('../lib/audio.js');
 
     const exported = await fetch(`${base}/api/history/export?format=md`);
     has(await exported.text(), '离线演示', '导出的 Markdown 里也标着离线演示');
+  });
+
+  /**
+   * 账号文件坏了：**不许拖垮服务，也不许当作空**。
+   *
+   * 这一条只能在这个文件里验：账号文件是在 `Server.start()` 里读的，
+   * 而「文件坏」得在起服务之前就摆好 —— 和上面那套「没配 Key」一模一样的原因。
+   *
+   * 正确的行为是：
+   *   · 转写照常（这个文件上面那几条已经跑通了）
+   *   · 登录 / 注册回 503 + 一句人话
+   *   · `/api/auth/me` 老实说「坏了」，界面据此把登录入口关掉
+   *   · **绝不能**顺手把文件当成空的（那等于让所有人重新注册一遍，
+   *     而且谁都能拿原来的名字占坑 —— 比服务起不来严重得多）
+   */
+  await group('账号文件坏了：服务照样在，但登录 / 注册明说停用', async () => {
+    const me = await getJson('/api/auth/me');
+    eq(me.status, 200, 'me 还是 200（它只是报状态）');
+    eq(me.body.user, null, '没登录');
+    eq(me.body.authBroken, true, '**如实说账号文件坏了**');
+    has(me.body.authError, '账号文件', '把原因说出来');
+
+    const reg = await sendJson('POST', '/api/auth/register', { name: 'someone', password: 'longenough1' });
+    eq(reg.status, 503, '注册 → 503');
+    has(reg.body.message, '账号文件', '说清是账号文件的问题');
+    eq(reg.body.code, 'auth_broken', '带 code（客户端据此把入口关掉）');
+
+    const login = await sendJson('POST', '/api/auth/login', { name: 'someone', password: 'longenough1' });
+    eq(login.status, 503, '登录也是 503');
+
+    const health = await getJson('/api/health');
+    eq(health.body.accounts.broken, true, 'health 里也说坏了');
+    eq(health.body.accounts.count, 0, '而且**没有**假装自己有账号');
+
+    // 转写在这条路上照常能用（上面几组已经证明过了，这里再点一句）
+    eq(health.body.history.count >= 2, true, '留档还在，转写没受影响');
   });
 
   await fsp.rm(dataDir, { recursive: true, force: true });

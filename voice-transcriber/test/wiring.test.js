@@ -187,7 +187,7 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
     ok(/action === 'drop-audio'/.test(appJs), '点了有处理');
     ok(/api\.deleteAudio\(id\)/.test(appJs), '调了接口');
     ok(/sub === 'audio'/.test(serverJs), '服务端认 /api/history/:id/audio 这个子路径');
-    ok(/history\.removeAudio\(id\)/.test(serverJs), '服务端调了 removeAudio');
+    ok(/store\.removeAudio\(id\)/.test(serverJs), '服务端调了 removeAudio（走的是按主人过滤过的 store）');
     ok(/async removeAudio\(id\)/.test(read('lib/store.js')), 'store 里有 removeAudio');
     // 删录音不能顺手把记录也删了
     ok(/removeAudio[\s\S]{0,400}record\.audio = null/.test(read('lib/store.js')), 'removeAudio 只清 audio 字段');
@@ -378,6 +378,132 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
     has(load, 'updateDraftButtons()', '载入留档时也会刷按钮');
     ok(/el\.editor\.addEventListener\('input', onEditorInput\)/.test(appJs) && /function onEditorInput[\s\S]{0,300}updateDraftButtons\(\)/.test(appJs),
       '手打文字也会刷按钮（没录过音、纯打字也有）');
+  });
+
+  await group('账号：取留档一律走 scope()，不许直接碰 history', async () => {
+    // 「跨账号看到别人的留档」不该靠每个接口记得传 owner ——
+    // 把「只看自己的」写进 scope 那一层的每个方法里，拿不到就是拿不到。
+    // 这条静态断言盯的就是「有没有哪个接口偷偷回到了根上」。
+    const authJs = read('lib/auth.js');
+    const authRulesJs = read('lib/auth-rules.js');
+    const storeJs = read('lib/store.js');
+
+    ok(/function ownerScope\(req\)/.test(serverJs), 'server.js 有 ownerScope 这个唯一入口');
+    ok(/return history\.scope\(ownerOf\(req\)\)/.test(serverJs), 'ownerScope 调的是 history.scope(ownerOf(req))');
+    ok(/function ownerOf\(req\)/.test(serverJs), '有 ownerOf：登录了是账号 id，没登录是 local');
+
+    // server.js 里 history. 只许出现在两处：scope（取那一桶）/ ready（等它读盘）
+    const allowed = new Set(['history.scope', 'history.ready']);
+    const bad = [];
+    const lines = serverJs.split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (/^\s*\*/.test(line) || /^\s*\/\//.test(line)) continue; // 注释不算
+      for (const m of line.matchAll(/\bhistory\.\w+/g)) {
+        if (allowed.has(m[0])) continue;
+        bad.push(`${i + 1}: ${m[0]}`);
+      }
+    }
+    eq(bad, [], 'server.js 里不该出现「绕过 scope 直接碰根 store」的调用');
+
+    // store.js 的 scope 里每个方法都得先过所有权
+    ok(/const reachable = \(id\) =>/.test(storeJs), 'scope 里有 reachable(id)：先看这条是不是你的');
+    ok(/if \(!reachable\(id\)\) return null/.test(storeJs), '取不到别人的记录');
+    ok(/filter\(\(r\) => ownerOf\(r\) === owner\)/.test(storeJs), '列表只列自己那一桶');
+    ok(/async claimLocal\(\)/.test(storeJs), '有 claimLocal（登录之后认领本地留档）');
+    has(storeJs, "if (owner === LOCAL_OWNER) return 0", '没登录时认领是原地打转（直接回 0）');
+    // 清空只清自己那桶，而且「扫孤儿音频」不许把别人的录音删掉
+    has(storeJs, 'const inUse = new Set()', '扫孤儿音频之前先算出「哪些还在用」');
+    has(storeJs, '!inUse.has(n)', '**只删没挂在任何记录上的音频**（不是目录里的全删）');
+
+    // 账号那三条底线
+    has(authJs, 'timingSafeEqual', '密码比较用 timingSafeEqual（`===` 会早退，把哈希一个字节一个字节漏出去）');
+    has(authJs, 'scryptSync', '密码用 scrypt 加盐');
+    has(authJs, 'createHmac', '令牌用 HMAC 签名');
+    ok(/'HttpOnly'/.test(authJs), 'Cookie 带 HttpOnly');
+    ok(/'SameSite=Lax'/.test(authJs), 'Cookie 带 SameSite=Lax');
+    has(authJs, 'users_file_broken', '**账号文件坏了要有专门的 code**（不许静默当成空）');
+    ok(/\|\|\s*!secret\)\s*return null/.test(authJs), '没有签名密钥时不认任何令牌（别退化成「不验签」）');
+    has(authJs, 'DUMMY_PASSWORD', '账号不存在时也照样算一遍 scrypt（耗时上分不出有没有这个人）');
+    has(authRulesJs, 'publicUser', '能发给浏览器的账号信息收在一个函数里');
+    ok(/tokenVersion: user\.tokenVersion|tokenVersion/.test(serverJs), '改密码会让 tokenVersion +1（别处的旧票立刻失效）');
+
+    // 前端：接口都在 api.js 里，不在别处另开一层 fetch
+    ok(/authMe:\s*\(\) => getJson\('\/api\/auth\/me'\)/.test(apiJs), 'api.js 有 authMe');
+    for (const name of ['register', 'login', 'logout', 'renameAccount', 'changePassword', 'recoverAccount', 'claimLocal']) {
+      ok(new RegExp(`${name}:`).test(apiJs), `api.js 有 ${name}`);
+    }
+    const frontAuth = read('js/auth.js');
+    not(/\bfetch\(/.test(frontAuth), '**js/auth.js 里一条 fetch 都没有**（接口调用都在 api.js）');
+    not(/apiKey|password\s*:\s*['"]/.test(frontAuth), 'js/auth.js 里没有写死的凭据');
+    ok(/credentials: 'same-origin'/.test(apiJs), 'api.js 的请求带 credentials（会话 Cookie 才发得出去）');
+  });
+
+  await group('账号：换身份那一下必须把稿子清干净（不然会自己换主人）', async () => {
+    const fn = /async function afterIdentityChange[\s\S]*?\n}/.exec(appJs);
+    ok(fn, '有 afterIdentityChange 这个唯一入口');
+    has(fn[0], 'resetDraft()', '**换身份清稿子那一侧**（解绑 recordId）');
+    has(fn[0], 'resetDesk()', '清录音台那一侧');
+    has(fn[0], 'refreshHistoryCount()', '顺手把留档数刷一遍');
+    // 登录 / 注册 / 找回 / 退出 / 认领都走它（各自 Reset 一遍就是各自漏一半）
+    const calls = (appJs.match(/afterIdentityChange\(/g) || []).length;
+    ok(calls >= 4, `登录 / 注册 / 找回 / 退出都走同一个入口（实际 ${calls} 处调用）`);
+    has(appJs, 'await afterIdentityChange(null', '退出登录也走它（回到 local 桶）');
+  });
+
+  await group('账号：「最近登录过」跟着改名走 + 登进去那一下弹层自己收起来', async () => {
+    // 这两条都是用户报上来的真事，各有一个「看着像没问题、其实没生效」的写法。
+    //
+    // ① 改名字之后「最近登录过」里还摆着旧名字 —— 点它一下，密码自然对不上。
+    //    病灶在于顺序：`state.account` 一改成新名字，再拿它当「原来是谁」去调
+    //    renameRememberedAccount，等于「把新名字改成新名字」，旧的那条谁也不管了。
+    const nameBranch = /mode === 'name'\)\s*\{([\s\S]*?)\n    \} else if \(mode === 'password'\)/.exec(appJs);
+    ok(nameBranch, 'app.js 里找得到改名字那一支');
+    const branch = nameBranch[1];
+    const atOld = branch.indexOf('const oldName = state.account');
+    const atRename = branch.indexOf('api.renameAccount(');
+    const atSwap = branch.indexOf('state.account = out.user');
+    ok(atOld >= 0, '改名字那一支先把旧名字记下来（`const oldName = state.account …`）');
+    ok(atOld < atRename, '**记旧名字在发请求之前**（请求回来后 state.account 已经是新名字了）');
+    ok(atRename < atSwap, '先 renameAccount，再换 state.account');
+    has(branch, 'renameRememberedAccount(readRecentAccounts(), oldName, out.user.name)', '列表里那条换成新名字');
+    not(
+      /renameRememberedAccount\(readRecentAccounts\(\),\s*state\.account\.name/.test(appJs),
+      '**不许再拿 state.account.name 当「原来是谁」**（那就是这个 bug 的写法）'
+    );
+    // 浏览器里已经躺着的旧名字（这个 bug 造出来的）也得能自己走掉：
+    // 服务端明确回「名字或密码不对」（code: invalid）时把那个名字从列表里去掉。
+    const catchBlock = /async function submitAuth[\s\S]*?catch \(err\) \{([\s\S]*?)\} finally \{/.exec(appJs);
+    ok(catchBlock, '找得到 submitAuth 的 catch');
+    has(catchBlock[1], 'forgetRecentAccount(readRecentAccounts(), name)', '登不上去的名字要从「最近登录过」里去掉');
+    has(catchBlock[1], "err.payload.code === 'invalid'", '只在**凭据明确不对**时删（网络 / 5xx / 限速一律不删）');
+    has(catchBlock[1], "mode === 'login'", '只有登录那一路会删（找回那路的 invalid 说的是恢复码）');
+    has(read('js/auth.js'), 'export function forgetRecentAccount', 'js/auth.js 里有这个纯函数');
+
+    // ② 登进去之后弹层还压在页面上，只有点 × 才走。收弹层这件事归 afterIdentityChange 管，
+    //    只有「要紧接着显示恢复码」那两处才留它开着（恢复码只在这一次的响应里）。
+    const fn = /async function afterIdentityChange[\s\S]*?\n}/.exec(appJs);
+    ok(fn, '有 afterIdentityChange');
+    has(fn[0], 'if (!opt.keepAuth) closeAuth()', '**换身份之后弹层自己收起来**（keepAuth 才留着）');
+    ok(
+      fn[0].indexOf('paintAccount()') < fn[0].indexOf('closeAuth()'),
+      '收弹层在 paintAccount 之后：closeAuth 要把焦点还给那个按钮，它露不露是 paintAccount 定的'
+    );
+    // 登录那一路不许留弹层；注册 / 找回只有真的要显示恢复码时才留
+    const loginBranch = /mode === 'login'\)\s*\{([\s\S]*?)\n    \} else if \(mode === 'register'\)/.exec(appJs);
+    ok(loginBranch, '找得到登录那一支');
+    not(/keepAuth/.test(loginBranch[1]), '**登录成功一律收弹层**（不许传 keepAuth）');
+    has(appJs, 'keepAuth: Boolean(out.recoveryCode)', '注册 / 找回：有恢复码才留弹层，没有就照常收起来');
+
+    // ③ 换账号那几句好消息**不许占着录音台下面那行提示**（那行是「现在在干什么」的位置）。
+    //    它长期挂在那儿的话，登录之后「已登录：XXX」不刷新就一直在（用户报的）。
+    not(/notice\(message/.test(fn[0]), '**换身份那一下不许往状态行写好消息**（写在那儿就再也不走了）');
+    has(fn[0], 'if (message) toast(message', '好消息走会自己消失的浮层');
+    has(fn[0], 'resetNotice()', '状态行复位');
+    has(appJs, 'function resetNotice()', '有 resetNotice 这个唯一入口');
+    has(appJs, "el.recHintHome = el.recHint.textContent", '**出厂文字从 index.html 读回来**（不在 JS 里再抄一份）');
+    // 早先那种「自己再补一句 closeAuth()」的写法已经收进来了，别再分叉出第二条路
+    not(/afterIdentityChange\([^)]*\);\s*\n\s*if \(out\.recoveryCode\) showRecoveryCode/.test(appJs), '恢复码那一支别再自己补 closeAuth');
   });
 
   await group('默认端口不和仓库里别的项目撞', async () => {

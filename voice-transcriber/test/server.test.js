@@ -131,17 +131,25 @@ const fake = http.createServer(async (req, res) => {
   const started = await Server.start({ port: 0, banner: false, probe: false });
   const base = `http://127.0.0.1:${started.port}`;
 
-  const getJson = async (p) => {
-    const res = await fetch(base + p);
-    return { status: res.status, body: await res.json() };
+  const getJson = async (p, options = {}) => {
+    const res = await fetch(base + p, options.cookie ? { headers: { cookie: options.cookie } } : {});
+    return { status: res.status, body: await res.json(), headers: res.headers };
   };
-  const sendJson = async (method, p, payload) => {
+  const sendJson = async (method, p, payload, options = {}) => {
+    const headers = { 'content-type': 'application/json' };
+    if (options.cookie) headers.cookie = options.cookie;
     const res = await fetch(base + p, {
       method,
-      headers: { 'content-type': 'application/json' },
+      headers,
       body: JSON.stringify(payload || {}),
     });
-    return { status: res.status, body: await res.json() };
+    return { status: res.status, body: await res.json(), headers: res.headers };
+  };
+  /** 把 set-cookie 收成「name=value」——后续请求拿它当 Cookie 头（浏览器会自动做这件事） */
+  const cookieOf = (res) => {
+    const raw = res.headers.get('set-cookie') || '';
+    const first = raw.split(';')[0].trim();
+    return first && first.includes('=') ? first : '';
   };
   const postForm = async (p, fields, audioBuf, filename, type) => {
     const form = new FormData();
@@ -638,6 +646,210 @@ const fake = http.createServer(async (req, res) => {
       const text = JSON.stringify(await getJson(p));
       not(text.includes('hk-testkey-123456'), `${p} 的响应里没有 Key`);
     }
+  });
+
+  /* ── 账号 ─────────────────────────────────────────────────
+   *
+   * 账号是**可选**的：前面那些测试全都在「没登录」的状态下跑通 = 本地模式照常能用。
+   * 这一组才开始验登录之后的事。
+   */
+  let aliceCookie = '';
+
+  await group('账号：没登录时是本地模式（不是错误）', async () => {
+    const me = await getJson('/api/auth/me');
+    eq(me.status, 200, '没登录也回 200');
+    eq(me.body.ok, true, 'ok');
+    eq(me.body.user, null, 'user 是 null —— 那不是错误，是本地模式');
+    eq(me.body.registerOpen, true, '注册入口开着');
+    eq(me.body.authBroken, false, '账号文件没坏');
+    eq(me.body.localCount, 0, '没登录时不报本地条数（那会变成「谁都能问」）');
+  });
+
+  await group('账号：注册 → 立刻拿到会话 Cookie（HttpOnly）', async () => {
+    const res = await sendJson('POST', '/api/auth/register', { name: 'alice', password: 'alice-pass-1', remember: true });
+    eq(res.status, 200, '200');
+    eq(res.body.ok, true, '注册成功');
+    eq(res.body.user.name, 'alice', '回到 publicUser');
+    ok(res.body.recoveryCode, '**恢复码当场给出来**（只这一次）');
+    ok(/^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(res.body.recoveryCode), `恢复码形状：${res.body.recoveryCode}`);
+    not(JSON.stringify(res.body.user).includes('alice-pass-1'), '回执里没有密码原文');
+    eq(res.body.user.password, undefined, '**没有密码哈希**');
+    eq(res.body.user.tokenVersion, undefined, '**没有 tokenVersion**');
+
+    const setCookie = res.headers.get('set-cookie') || '';
+    has(setCookie, 'vt_session=', '下发了会话 Cookie');
+    has(setCookie, 'HttpOnly', '**HttpOnly**（页面脚本读不到）');
+    has(setCookie, 'SameSite=Lax', 'SameSite=Lax（跨站 POST 不带它）');
+    has(setCookie, 'Max-Age=', '勾了「记住我」才有 Max-Age');
+    not(/Secure/.test(setCookie), '本机 http 下不带 Secure（带了这条 Cookie 就发不出去）');
+    aliceCookie = cookieOf(res);
+    ok(aliceCookie.startsWith('vt_session='), '拿到 Cookie');
+
+    const me = await getJson('/api/auth/me', { cookie: aliceCookie });
+    eq(me.body.user.name, 'alice', '带着 Cookie 问「我是谁」就认出来了');
+  });
+
+  await group('账号：注册的边角（名字重了 / 太短 / 密码太短）', async () => {
+    const dup = await sendJson('POST', '/api/auth/register', { name: 'ALICE', password: 'another-pass-1' });
+    eq(dup.status, 400, '重名 → 400');
+    eq(dup.body.code, 'name_taken', '说清是名字被占了');
+    eq(dup.body.message, '这个名字已经有人用了', '**大小写不敏感**（ALICE 和 alice 是同一个人）');
+
+    const badName = await sendJson('POST', '/api/auth/register', { name: 'a', password: 'longenough1' });
+    eq(badName.body.code, 'bad_name', '名字太短');
+    const badPwd = await sendJson('POST', '/api/auth/register', { name: 'bob', password: '123' });
+    eq(badPwd.body.code, 'bad_password', '密码太短');
+  });
+
+  await group('账号：留档按人分开 —— 拿别人的 id 也取不到', async () => {
+    // alice 录一条
+    const form = new FormData();
+    form.append('audio', new Blob([WAV], { type: 'audio/wav' }), 'recording.wav');
+    form.append('model', 'whisper-1');
+    form.append('durationSec', '1');
+    const made = await fetch(`${base}/api/transcribe`, {
+      method: 'POST',
+      headers: { cookie: aliceCookie },
+      body: form,
+    }).then((r) => r.json());
+    eq(made.ok, true, 'alice 转成功');
+    const aliceRecord = made.record.id;
+    ok(made.record.owner && made.record.owner !== 'local', `这条记在 alice 名下（owner=${made.record.owner}）`);
+
+    // alice 看得到
+    const aliceList = await getJson('/api/history?limit=100', { cookie: aliceCookie });
+    eq(aliceList.body.total, 1, 'alice 只看到自己那 1 条（之前测出来的一堆本地记录不算她的）');
+    eq(aliceList.body.items[0].id, aliceRecord, '就是她刚才那条');
+
+    // 没登录的人看不到 alice 的
+    const anon = await getJson('/api/history?limit=100');
+    not(anon.body.items.some((i) => i.id === aliceRecord), '**没登录的人看不到 alice 那条**');
+    ok(anon.body.total >= 1, '本地桶里那些还在（本地模式照常能用）');
+
+    // 拿 id 直接问，也一律取不到
+    eq((await getJson(`/api/history/${aliceRecord}`)).status, 404, '没登录 → 404');
+    eq((await sendJson('PATCH', `/api/history/${aliceRecord}`, { text: '篡改' })).status, 404, '改不了');
+    eq((await sendJson('DELETE', `/api/history/${aliceRecord}`, {})).status, 404, '删不了');
+    eq((await fetch(`${base}/api/history/${aliceRecord}/audio`)).status, 404, '录音也听不了');
+    eq((await fetch(`${base}/api/history/${aliceRecord}/subtitle?format=srt`)).status, 404, '**字幕也下不了**（那里有全文）');
+    ok((await getJson(`/api/history/${aliceRecord}`, { cookie: aliceCookie })).status === 200, 'alice 自己取得到');
+
+    // 健康检查里的条数也是按人算的
+    eq((await getJson('/api/health')).body.history.count, anon.body.total, '没登录时 health 报的是本地桶的条数');
+    eq((await getJson('/api/health', { cookie: aliceCookie })).body.history.count, 1, 'alice 的是 1');
+  });
+
+  await group('账号：第二个账号看不见第一个的（这就是这条线的意义）', async () => {
+    const res = await sendJson('POST', '/api/auth/register', { name: 'bob', password: 'bob-pass-123' });
+    eq(res.status, 200, 'bob 注册成功');
+    const bobCookie = cookieOf(res);
+    const list = await getJson('/api/history?limit=100', { cookie: bobCookie });
+    eq(list.body.total, 0, '**bob 一条都看不到**（不是「看不到 alice 的」，是压根没有）');
+  });
+
+  await group('账号：登出回到本地桶（留档一个字节都不动）', async () => {
+    const before = (await getJson('/api/history?limit=100')).body.total;
+    const out = await sendJson('POST', '/api/auth/logout', {}, { cookie: aliceCookie });
+    eq(out.status, 200, '200');
+    eq(out.body.user, null, '回执说已经没人了');
+    const setCookie = out.headers.get('set-cookie') || '';
+    has(setCookie, 'Max-Age=0', '用一个立刻过期的 Cookie 盖掉');
+    // 即使客户端还留着旧 Cookie，服务端也只认清掉的那张
+    const after = (await getJson('/api/history?limit=100')).body.total;
+    eq(after, before, '本地桶的条数没变（登出不是清空）');
+  });
+
+  await group('账号：改名字不动 token，改密码把别处的登录踢下线', async () => {
+    const login = await sendJson('POST', '/api/auth/login', { name: 'alice', password: 'alice-pass-1', remember: true });
+    eq(login.status, 200, '登录成功');
+    const cookie1 = cookieOf(login);
+
+    const renamed = await sendJson('POST', '/api/auth/name', { name: '阿黎' }, { cookie: cookie1 });
+    eq(renamed.status, 200, '改名成功');
+    eq(renamed.body.user.name, '阿黎', '名字换了');
+    // 名字不是凭证：改完之后**这张票还能用**
+    eq((await getJson('/api/auth/me', { cookie: cookie1 })).body.user.name, '阿黎', '**改名不会把当前这张票作废**');
+    const taken = await sendJson('POST', '/api/auth/name', { name: 'bob' }, { cookie: cookie1 });
+    eq(taken.body.code, 'name_taken', '换成别人的名字不行');
+
+    const pwd = await sendJson('POST', '/api/auth/password', { oldPassword: 'alice-pass-1', newPassword: 'alice-pass-2', remember: true }, { cookie: cookie1 });
+    eq(pwd.status, 200, '改密码成功');
+    // 改密码让 tokenVersion +1：旧票作废，但**这张补了一张新的**
+    const cookie2 = cookieOf(pwd);
+    ok(cookie2 && cookie2 !== cookie1, '**补发了一张新的票**（不然「改完密码就被踢出去」）');
+    eq((await getJson('/api/auth/me', { cookie: cookie2 })).body.user.name, '阿黎', '新票能用');
+    eq((await getJson('/api/auth/me', { cookie: cookie1 })).body.user, null, '**旧票立刻失效**');
+    eq((await sendJson('POST', '/api/auth/name', { name: 'x' }, { cookie: cookie1 })).status, 401, '旧票调需要登录的接口 → 401');
+  });
+
+  await group('账号：用恢复码找回密码', async () => {
+    const fresh = await sendJson('POST', '/api/auth/register', { name: 'carol', password: 'carol-pass-1' });
+    const code = fresh.body.recoveryCode;
+    const wrong = await sendJson('POST', '/api/auth/recover', { name: 'carol', code: 'AAAA-BBBB-CCCC', newPassword: 'carol-pass-2' });
+    eq(wrong.status, 400, '恢复码不对 → 400');
+    eq(wrong.body.code, 'invalid', '而且不告诉对方是名字错还是码错');
+
+    const okRecover = await sendJson('POST', '/api/auth/recover', { name: 'carol', code, newPassword: 'carol-pass-2' });
+    eq(okRecover.status, 200, '找回成功');
+    ok(okRecover.body.recoveryCode && okRecover.body.recoveryCode !== code, '**换了一把新钥匙**');
+    ok(cookieOf(okRecover), '找回成功就等于登录成功（补发一张票）');
+    // 旧恢复码当场作废
+    const reuse = await sendJson('POST', '/api/auth/recover', { name: 'carol', code, newPassword: 'carol-pass-3' });
+    eq(reuse.status, 400, '**旧恢复码再用不行**');
+    // 新密码能登
+    eq((await sendJson('POST', '/api/auth/login', { name: 'carol', password: 'carol-pass-2' })).status, 200, '新密码能登');
+  });
+
+  await group('账号：登录失败会限速（不然可以对着密码试一整夜）', async () => {
+    // 拿一个不存在 + 独立的名字来试，免得把 alice 的额度用光
+    let last = null;
+    for (let i = 0; i < 9; i += 1) {
+      last = await sendJson('POST', '/api/auth/login', { name: 'never-exists', password: 'wrong-password' });
+    }
+    eq(last.status, 429, '试到第 9 次就被挡住了');
+    eq(last.body.code, 'rate_limited', '说清是限速');
+    has(last.body.message, '等', '还告诉要等多久');
+    // 别的名字不受连坐（键里带名字）
+    eq((await sendJson('POST', '/api/auth/login', { name: 'carol', password: 'carol-pass-2' })).status, 200, '别人照常能登');
+  });
+
+  await group('账号：把本地留档认领过来', async () => {
+    const login = await sendJson('POST', '/api/auth/login', { name: 'bob', password: 'bob-pass-123' });
+    const bobCookie = cookieOf(login);
+    const me = await getJson('/api/auth/me', { cookie: bobCookie });
+    ok(me.body.localCount >= 1, `登录之后能看到本地还有 ${me.body.localCount} 条`);
+
+    const claimed = await sendJson('POST', '/api/auth/claim', {}, { cookie: bobCookie });
+    eq(claimed.status, 200, '200');
+    eq(claimed.body.moved, me.body.localCount, '认领的条数对得上');
+    eq((await getJson('/api/history?limit=100', { cookie: bobCookie })).body.total, claimed.body.moved, '现在 bob 名下就是这些');
+    eq((await getJson('/api/history?limit=100')).body.total, 0, '本地桶空了');
+    eq((await getJson('/api/auth/me', { cookie: bobCookie })).body.localCount, 0, '再问就是 0');
+    // 没登录调这条 → 401
+    eq((await sendJson('POST', '/api/auth/claim', {})).status, 401, '没登录不许认领');
+  });
+
+  await group('账号：需要登录的接口在没登录时回 401，而不是「悄悄当成 local」', async () => {
+    for (const [method, p, body] of [
+      ['POST', '/api/auth/name', { name: 'someone' }],
+      ['POST', '/api/auth/password', { oldPassword: 'x', newPassword: 'yyyyyyyy1' }],
+      ['POST', '/api/auth/claim', {}],
+    ]) {
+      const res = await sendJson(method, p, body);
+      eq(res.status, 401, `${p} 没登录 → 401`);
+      has(res.body.message, '需要先登录', `${p} 说清要登录`);
+    }
+    const unknown = await getJson('/api/auth/nope');
+    eq(unknown.status, 404, '不认识的 auth 路径 → 404');
+  });
+
+  await group('账号：账号文件是好的（坏文件那一条在 offline-server 里，见那边的说明）', async () => {
+    // 「账号文件坏了」必须在**加载前后环境已经定下来**的那个进程里验（server.js 是 require 时读环境的），
+    // 所以那一条写在 test/offline-server.test.js 里 —— 它本来就是个「换个环境再起一次」的文件。
+    const health = await getJson('/api/health');
+    eq(health.body.accounts.broken, false, '这个进程里账号文件是好的');
+    eq(health.body.accounts.count, 3, '注册了 alice / bob / carol 三个账号');
+    eq(health.body.accounts.registerOpen, true, '注册入口开着');
   });
 
   await fsp.rm(dataDir, { recursive: true, force: true });

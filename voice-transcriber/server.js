@@ -34,6 +34,8 @@ const Chat = require('./lib/chat.js');
 const Enrich = require('./lib/enrich.js');
 const Subtitle = require('./lib/subtitle.js');
 const Speakers = require('./lib/speakers.js');
+const Auth = require('./lib/auth.js');
+const AuthRules = require('./lib/auth-rules.js');
 
 const ROOT = __dirname;
 const APP = { id: 'voice-transcriber', name: '拾音', subtitle: '语音转写台' };
@@ -59,6 +61,25 @@ const history = Store.createStore({
   dir: path.join(DATA_DIR, 'history'),
   audioDir: path.join(DATA_DIR, 'audio'),
 });
+
+/* ── 账号 ─────────────────────────────────────────────────
+ *
+ * 定位：**可选**。不登录就是原来那样（本地模式，留档写在 'local' 那一桶）；
+ * 登录之后多出账号，以及「按人分开的留档」。
+ *
+ * 和前面三个应用（ai-chat / writing-assistant / ai-image-generator）是同一套做法，
+ * 连三条底线都一样：密码 scrypt、令牌 HMAC 签名、账号文件坏了绝不当作空。
+ */
+const USERS_FILE = process.env.VT_USERS_FILE || path.join(DATA_DIR, 'users.json');
+/** 令牌签名密钥：环境变量优先，否则落在 data/auth-secret（**不进账号文件**） */
+const SECRET_FILE = process.env.VT_AUTH_SECRET_FILE || path.join(DATA_DIR, 'auth-secret');
+const users = Auth.createUserStore({ file: USERS_FILE });
+const loginLimiter = Auth.createRateLimiter({ max: 8, windowMs: 10 * 60 * 1000 });
+let authSecret = '';
+let authBroken = null;
+const AUTH_BROKEN = '账号文件读不了，登录 / 注册暂时停用（转写本身不受影响）';
+/** 谁能注册。关掉之后只有已经存在的账号能登录（VT_ALLOW_REGISTER=0） */
+const REGISTER_OPEN = !['0', 'false', 'no', 'off'].includes(String(process.env.VT_ALLOW_REGISTER || '').trim().toLowerCase());
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -136,6 +157,104 @@ function sameOrigin(req) {
   } catch {
     return false;
   }
+}
+
+/* ── 账号：会话与身份 ─────────────────────────────────────── */
+
+/**
+ * 读账号文件 + 准备签密钥。
+ *
+ * 读不了**不退出进程**：转写照常能用，坏的只是账号那几条路。
+ * 而且**绝不能**顺手把文件当成空的 —— 那等于让所有人重新注册一遍（见 lib/auth.js 第 3 条底线）。
+ */
+async function initAuth() {
+  try {
+    authSecret = await Auth.loadSecret({ file: SECRET_FILE });
+    const count = await users.init();
+    console.log(`  账号：${count ? `${count} 个（登录可选）` : '还没有账号（登录 / 注册入口开着）'}`);
+  } catch (err) {
+    authBroken = err;
+    console.error(`\n  账号文件读不了：${err.message}`);
+    console.error('  为了不把已有账号当成空，登录 / 注册暂时停用。转写本身不受影响。\n');
+  }
+}
+
+/** 这次请求是 https 吗（决定要不要给 Cookie 加 Secure） */
+function isSecure(req) {
+  if (req.socket && req.socket.encrypted) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  return proto === 'https';
+}
+
+/** 限速的键：**IP + 名字**。按名字而不是只按 IP，是为了让同一台机器上两个人互不连坐 */
+function limitKey(req, name) {
+  const ip = (req.socket && req.socket.remoteAddress) || 'unknown';
+  return `${ip}|${AuthRules.nameKey(name)}`;
+}
+
+/**
+ * 当前登录的是谁。
+ * 四道：有 Cookie、签名对且没过期、这个 id 还在、令牌版本和账号当前版本一致
+ *（最后一条是「改密码之后别处立刻失效」的实现）。
+ */
+function currentUser(req) {
+  if (!authSecret || authBroken) return null;
+  const token = Auth.readCookie(req.headers.cookie, Auth.TOKEN_COOKIE);
+  if (!token) return null;
+  const payload = Auth.verifyToken(token, authSecret);
+  if (!payload) return null;
+  const user = users.byId(payload.uid);
+  if (!user) return null;
+  if ((Number(user.tokenVersion) || 1) !== (Number(payload.tv) || 1)) return null;
+  return user;
+}
+
+/** 下发登录态。remember = 「记住我」（不带这个就是浏览器会话 Cookie，关掉窗口就没了） */
+function startSession(req, res, user, options) {
+  const remember = Boolean(options && options.remember);
+  const now = Date.now();
+  const token = Auth.signToken(
+    { uid: user.id, tv: Number(user.tokenVersion) || 1, iat: now, exp: now + Auth.TOKEN_TTL_MS },
+    authSecret
+  );
+  res.setHeader(
+    'set-cookie',
+    Auth.sessionCookie(token, {
+      maxAgeSeconds: remember ? Math.floor(Auth.TOKEN_TTL_MS / 1000) : 0,
+      secure: isSecure(req),
+    })
+  );
+}
+
+/** 需要登录的接口统一从这儿过 */
+function requireUser(req, res) {
+  if (authBroken) {
+    json(res, 503, { ok: false, message: AUTH_BROKEN, code: 'auth_broken' });
+    return null;
+  }
+  const user = currentUser(req);
+  if (!user) {
+    json(res, 401, { ok: false, message: '需要先登录', code: 'unauthorized' });
+    return null;
+  }
+  return user;
+}
+
+/** 这条留档归谁：登录了是账号 id，没登录是 'local' */
+function ownerOf(req) {
+  const user = currentUser(req);
+  return user ? user.id : Auth.LOCAL_OWNER;
+}
+
+/**
+ * 按主人取留档 —— 每个请求现算一次。
+ *
+ * **接口里一律用这一份，不许直接碰 `history`**：把「只看自己的」写进这一层的每个方法里，
+ * 跨账号看到别人的留档就不是「靠每个接口记得传 owner」，而是根本拿不到。
+ * `test/wiring.test.js` 里有一条静态断言盯着这件事。
+ */
+function ownerScope(req) {
+  return history.scope(ownerOf(req));
 }
 
 /* ── 转写 ─────────────────────────────────────────────────
@@ -312,6 +431,7 @@ async function handleTranscribe(req, res) {
 
   // 转写完立刻落档：好不容易录的、好不容易转出来的，绝不能因为「忘了点保存」而丢。
   // 客户端接下来编辑，就是对同一条记录 PATCH。
+  const store = ownerScope(req);
   let record = null;
   try {
     const draft = Record.normalizeRecord({
@@ -328,9 +448,10 @@ async function handleTranscribe(req, res) {
       speakers,
       createdAt: Record.nowIso(),
     });
-    const saved = await history.saveAudio(draft.id, buffer, sniffed.kind === 'unknown' ? 'webm' : sniffed.ext);
+    // 录音文件按记录 id 起名（随机 id，不会撞），先存音频再建记录
+    const saved = await store.saveAudio(draft.id, buffer, sniffed.kind === 'unknown' ? 'webm' : sniffed.ext);
     draft.audio = { file: saved.file, bytes: saved.bytes, mime: mimeForUpstream, format: saved.format };
-    record = await history.create(draft);
+    record = await store.create(draft);
   } catch (err) {
     // 落档失败不该让用户连文字都看不到 —— 文字照回，只是说一句没存上
     console.error('[history] 转写完没存上：', err && err.message);
@@ -412,7 +533,7 @@ async function handleEnrich(req, res) {
     }
     if (Object.keys(patch).length) {
       try {
-        record = await history.update(id, patch);
+        record = await ownerScope(req).update(id, patch);
       } catch (err) {
         console.error('[history] 译文 / 关键词没存上：', err && err.message);
       }
@@ -430,8 +551,9 @@ async function handleEnrich(req, res) {
  * 没有（gpt-4o-transcribe 不给时间戳）→ 按字数平均估，并在 note 里说明。
  * 这两种在界面上是不同的说法，导出的时候也一样 —— 不能让人拿一份估的时间轴去对帧。
  */
-async function handleSubtitle(res, id, url) {
-  const record = await history.get(id);
+async function handleSubtitle(req, res, id, url) {
+  // 同样从 ownerScope 取：拿到别人的 id 也取不到东西（字幕里有全文，这条不能松）
+  const record = await ownerScope(req).get(id);
   if (!record) return json(res, 404, { ok: false, message: '这条转写已经不在了' });
   const format = url.searchParams.get('format') === 'vtt' ? 'vtt' : 'srt';
   const out = Subtitle.build({
@@ -450,6 +572,155 @@ async function handleSubtitle(res, id, url) {
     'x-subtitle-cues': String(out.cues),
   });
   res.end(out.body);
+}
+
+/* ── 账号 ─────────────────────────────────────────────────
+ *
+ * 这几条路的形状都一样：同源检查（在路由入口统一做）→ 读体 → 干事 → 回 publicUser。
+ * 「谁能注册」由 VT_ALLOW_REGISTER 控制；「谁能登录」由 data/users.json 决定。
+ *
+ * 注意 `message`（不是 `error`）：这个项目错误一律回 `{ ok:false, message }`，
+ * 前端的 unwrap 也只认 message。别为了「像别的项目」把它改成 error，那是白丢一句话。
+ */
+async function handleAuth(req, res, url, method) {
+  const path = url.pathname;
+
+  // 当前登录的是谁。没登录也回 200（user: null）—— 这不是错误，是「本地模式」
+  if (path === '/api/auth/me' && method === 'GET') {
+    const user = currentUser(req);
+    return json(res, 200, {
+      ok: true,
+      user: AuthRules.publicUser(user),
+      registerOpen: REGISTER_OPEN,
+      authBroken: Boolean(authBroken),
+      authError: authBroken ? AUTH_BROKEN : '',
+      // 本地桶里还有几条 —— 登录之后界面上那句「把本地的 N 条认领过来」靠它
+      localCount: user ? await history.scope(Auth.LOCAL_OWNER).count() : 0,
+    });
+  }
+
+  if (path === '/api/auth/register' && method === 'POST') {
+    if (authBroken) return json(res, 503, { ok: false, message: AUTH_BROKEN, code: 'auth_broken' });
+    if (!REGISTER_OPEN) {
+      return json(res, 403, { ok: false, message: '这台服务关了注册（VT_ALLOW_REGISTER=0）', code: 'register_closed' });
+    }
+    const body = await readBody(req).catch(() => ({}));
+    const key = limitKey(req, body.name);
+    const gate = loginLimiter.check(key);
+    if (!gate.allowed) {
+      return json(res, 429, {
+        ok: false,
+        message: `试得有点频繁，请等 ${Math.ceil(gate.retryAfterMs / 1000)} 秒再试`,
+        code: 'rate_limited',
+      });
+    }
+    const result = await users.register({ name: body.name, password: body.password, avatar: body.avatar });
+    if (!result.ok) {
+      loginLimiter.fail(key);
+      return json(res, 400, { ok: false, message: result.error, code: result.code });
+    }
+    loginLimiter.succeed(key);
+    startSession(req, res, result.user, { remember: body.remember === true });
+    // 恢复码只在这一次响应里出现：界面必须当场让用户抄下来，服务端也存不回来
+    return json(res, 200, { ok: true, user: AuthRules.publicUser(result.user), recoveryCode: result.recoveryCode });
+  }
+
+  if (path === '/api/auth/recover' && method === 'POST') {
+    if (authBroken) return json(res, 503, { ok: false, message: AUTH_BROKEN, code: 'auth_broken' });
+    const body = await readBody(req).catch(() => ({}));
+    const key = limitKey(req, body.name);
+    const gate = loginLimiter.check(key);
+    if (!gate.allowed) {
+      return json(res, 429, {
+        ok: false,
+        message: `试得有点频繁，请等 ${Math.ceil(gate.retryAfterMs / 1000)} 秒再试`,
+        code: 'rate_limited',
+      });
+    }
+    const result = await users.recover({ name: body.name, code: body.code, newPassword: body.newPassword });
+    if (!result.ok) {
+      loginLimiter.fail(key);
+      return json(res, result.code === 'no_recovery' ? 409 : 400, {
+        ok: false,
+        message: result.error,
+        code: result.code,
+      });
+    }
+    loginLimiter.succeed(key);
+    // 恢复成功就等于登录成功：别的设备上的旧票已经作废，这里给这张补一张新的
+    startSession(req, res, result.user, { remember: body.remember === true });
+    return json(res, 200, { ok: true, user: AuthRules.publicUser(result.user), recoveryCode: result.recoveryCode });
+  }
+
+  if (path === '/api/auth/login' && method === 'POST') {
+    if (authBroken) return json(res, 503, { ok: false, message: AUTH_BROKEN, code: 'auth_broken' });
+    const body = await readBody(req).catch(() => ({}));
+    const key = limitKey(req, body.name);
+    const gate = loginLimiter.check(key);
+    if (!gate.allowed) {
+      return json(res, 429, {
+        ok: false,
+        message: `试得有点频繁，请等 ${Math.ceil(gate.retryAfterMs / 1000)} 秒再试`,
+        code: 'rate_limited',
+      });
+    }
+    const result = await users.verify({ name: body.name, password: body.password });
+    if (!result.ok) {
+      loginLimiter.fail(key);
+      return json(res, 401, { ok: false, message: result.error, code: result.code });
+    }
+    loginLimiter.succeed(key);
+    startSession(req, res, result.user, { remember: body.remember === true });
+    return json(res, 200, { ok: true, user: AuthRules.publicUser(result.user) });
+  }
+
+  if (path === '/api/auth/logout' && method === 'POST') {
+    // 退出只是把浏览器手里那张票作废。**留档一个字节都不动** ——
+    // 退出之后回到的是「本地模式」那一桶，不是空的。
+    res.setHeader('set-cookie', Auth.clearSessionCookie());
+    return json(res, 200, { ok: true, user: null });
+  }
+
+  if (path === '/api/auth/name' && method === 'POST') {
+    const user = requireUser(req, res);
+    if (!user) return undefined;
+    const body = await readBody(req).catch(() => ({}));
+    // 名字不是凭证：改它**不动 tokenVersion**，别处开着的页面照常待着
+    const result = await users.rename(user.id, body.name);
+    if (!result.ok) {
+      return json(res, result.code === 'no_user' ? 401 : 400, {
+        ok: false,
+        message: result.error,
+        code: result.code,
+      });
+    }
+    return json(res, 200, { ok: true, user: AuthRules.publicUser(result.user), unchanged: result.unchanged === true });
+  }
+
+  if (path === '/api/auth/password' && method === 'POST') {
+    const user = requireUser(req, res);
+    if (!user) return undefined;
+    const body = await readBody(req).catch(() => ({}));
+    const result = await users.setPassword(user.id, {
+      oldPassword: body.oldPassword,
+      newPassword: body.newPassword,
+    });
+    if (!result.ok) return json(res, 400, { ok: false, message: result.error, code: result.code });
+    // 改密码会让 tokenVersion +1（别处的旧令牌立刻失效），
+    // 所以**要给自己补发一张新的** —— 否则「改完密码就被踢出去」，用户会以为改坏了。
+    startSession(req, res, result.user, { remember: body.remember === true });
+    return json(res, 200, { ok: true, user: AuthRules.publicUser(result.user) });
+  }
+
+  if (path === '/api/auth/claim' && method === 'POST') {
+    // 把「没登录时录的」那些留档认领到当前账号名下
+    const user = requireUser(req, res);
+    if (!user) return undefined;
+    const moved = await history.scope(user.id).claimLocal();
+    return json(res, 200, { ok: true, moved, user: AuthRules.publicUser(user) });
+  }
+
+  return json(res, 404, { ok: false, message: '没有这个接口：' + path });
 }
 
 /* ── 模型 ─────────────────────────────────────────────────
@@ -535,17 +806,21 @@ async function handleProbe(req, res, url) {
 
 /* ── 留档 ─────────────────────────────────────────────────
  *
- * 全部是同步的本地文件操作（一条记录一个 json），不需要登录：
- * 这是个跑在本机 127.0.0.1 上的自用工具，留档就是这台机器上你一个人的。
+ * 全部是本地文件操作（一条记录一个 json）。
+ *
+ * **每个方法都从 `store`（= ownerScope(req)）拿，不是从 `history` 拿**：
+ * 那个 scope 只看得见当前这个人的那一桶 —— 登录了是账号 id，没登录是 'local'。
+ * 「跨账号看到别人的留档」因此在结构上就不可能，而不是靠这里记得传 owner。
  */
 async function handleHistory(req, res, url, method) {
   const parts = url.pathname.split('/').filter(Boolean); // ['api','history', id?, 'audio'?]
   const id = parts[2] && parts[2] !== 'export' ? decodeURIComponent(parts[2]) : '';
   const sub = parts[3] || '';
+  const store = ownerScope(req);
 
   if (method === 'GET' && parts[2] === 'export') {
     const format = ['md', 'txt', 'json'].includes(url.searchParams.get('format')) ? url.searchParams.get('format') : 'md';
-    const out = await history.exportAll(format, {
+    const out = await store.exportAll(format, {
       q: url.searchParams.get('q') || '',
       language: url.searchParams.get('language') || '',
       starred: url.searchParams.get('starred') === '1',
@@ -561,7 +836,7 @@ async function handleHistory(req, res, url, method) {
 
   // 回放原始录音
   if (method === 'GET' && id && sub === 'audio') {
-    const file = await history.audioPath(id);
+    const file = await store.audioPath(id);
     if (!file) return json(res, 404, { ok: false, message: '这条记录没有留住录音文件' });
     const stat = await fs.promises.stat(file);
     const ext = path.extname(file).toLowerCase();
@@ -576,17 +851,17 @@ async function handleHistory(req, res, url, method) {
 
   // 字幕：/api/history/:id/subtitle?format=srt|vtt
   if (method === 'GET' && id && sub === 'subtitle') {
-    return handleSubtitle(res, id, url);
+    return handleSubtitle(req, res, id, url);
   }
 
   if (method === 'GET' && id) {
-    const record = await history.get(id);
+    const record = await store.get(id);
     if (!record) return json(res, 404, { ok: false, message: '这条转写已经不在了' });
     return json(res, 200, { ok: true, record });
   }
 
   if (method === 'GET') {
-    const list = await history.list({
+    const list = await store.list({
       q: url.searchParams.get('q') || '',
       language: url.searchParams.get('language') || '',
       starred: url.searchParams.get('starred') === '1',
@@ -602,7 +877,7 @@ async function handleHistory(req, res, url, method) {
     // 新存一条。正常流程里转写完就已经落档了；这条是给「改的那条被删了」兜底的
     try {
       const body = await readBody(req);
-      const record = await history.create(body.record || body);
+      const record = await store.create(body.record || body);
       return json(res, 201, { ok: true, record, summary: Record.summarize(record) });
     } catch (err) {
       return json(res, 400, { ok: false, message: err.message });
@@ -612,7 +887,7 @@ async function handleHistory(req, res, url, method) {
   if (method === 'PATCH') {
     if (!id) return json(res, 400, { ok: false, message: '缺少记录 id' });
     const body = await readBody(req).catch(() => ({}));
-    const record = await history.update(id, body);
+    const record = await store.update(id, body);
     if (!record) return json(res, 404, { ok: false, message: '这条转写已经不在了' });
     return json(res, 200, { ok: true, record, summary: Record.summarize(record) });
   }
@@ -620,9 +895,9 @@ async function handleHistory(req, res, url, method) {
   if (method === 'DELETE') {
     // 只删录音、留文字。要排在「删记录」前面，不然 /api/history/:id/audio 会被当成删记录。
     if (id && sub === 'audio') {
-      const record = await history.removeAudio(id);
+      const record = await store.removeAudio(id);
       if (!record) {
-        const exists = await history.get(id);
+        const exists = await store.get(id);
         return json(res, exists ? 400 : 404, {
           ok: false,
           message: exists ? '这条留档本来就没有录音' : '这条转写已经不在了',
@@ -637,10 +912,10 @@ async function handleHistory(req, res, url, method) {
       if (url.searchParams.get('confirm') !== '1') {
         return json(res, 400, { ok: false, message: '清空留档需要 confirm=1' });
       }
-      const removed = await history.clear();
+      const removed = await store.clear();
       return json(res, 200, { ok: true, removed });
     }
-    const okDelete = await history.remove(id);
+    const okDelete = await store.remove(id);
     if (!okDelete) return json(res, 404, { ok: false, message: '这条转写已经不在了' });
     return json(res, 200, { ok: true, id });
   }
@@ -701,6 +976,9 @@ const server = http.createServer(async (req, res) => {
       return json(res, 403, { ok: false, message: '跨站请求被拒绝' });
     }
 
+    if (url.pathname === '/api/auth/me' || url.pathname.startsWith('/api/auth/')) {
+      return handleAuth(req, res, url, method);
+    }
     if (url.pathname === '/api/health' && method === 'GET') {
       return json(res, 200, {
         ok: true,
@@ -721,7 +999,9 @@ const server = http.createServer(async (req, res) => {
         },
         limitMB: Math.round(Audio.LIMITS.maxBytes / 1024 / 1024),
         languages: Languages.LANGUAGES.length,
-        history: { count: await history.count() },
+        // 这是**当前这个人**的条数（没登录就是本地桶），不是整台机器的
+        history: { count: await ownerScope(req).count() },
+        accounts: { count: users.count(), registerOpen: REGISTER_OPEN, broken: Boolean(authBroken) },
         // 转写之外还能做什么：翻译 / 关键词要走对话模型，实时预览只靠转写接口本身
         features: {
           translate: config.live,
@@ -785,6 +1065,7 @@ function banner(actualPort) {
   }
   console.log('  留档目录：' + path.join(DATA_DIR, 'history'));
   console.log('  录音目录：' + path.join(DATA_DIR, 'audio'));
+  console.log(`  账号：${REGISTER_OPEN ? '登录可选（不登录就用本地模式，留档存在 local 那一桶）' : '注册已关闭（VT_ALLOW_REGISTER=0），已有账号照常登录'}`);
   console.log('  浏览器要允许麦克风：录音是通过页面自己拿的，服务端不碰麦克风。');
   console.log('  按 Ctrl+C 停止。');
 }
@@ -814,6 +1095,7 @@ function start(options) {
       server.removeListener('error', onError);
       const actual = server.address().port;
       await statusStore.ready();
+      await initAuth();
       if (opt.banner !== false) banner(actual);
       if (opt.probe !== false) {
         // 不 await：探针是后台的事，服务已经可以用了
