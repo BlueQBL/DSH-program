@@ -55,8 +55,11 @@ export const api = {
    * 用 multipart/form-data —— 浏览器的 FormData 会自己带上 boundary，
    * 所以这里**不能**手动设 content-type（设了 boundary 就没了）。
    *
+   * stream: true 表示「实时识别的分段预览」：服务端只回文字，
+   * 不建留档、不存音频（一分钟会发二三十段，存了就全是垃圾）。
+   *
    * @param {{blob: Blob, filename: string, model: string, language: string,
-   *          durationSec: number, source: string, prompt?: string}} input
+   *          durationSec: number, source: string, prompt?: string, stream?: boolean}} input
    */
   async transcribe(input) {
     const form = new FormData();
@@ -66,9 +69,19 @@ export const api = {
     if (input.prompt) form.append('prompt', input.prompt);
     if (input.durationSec) form.append('durationSec', String(input.durationSec));
     if (input.source) form.append('source', input.source);
+    if (input.stream) form.append('stream', '1');
     const res = await fetch('/api/transcribe', { method: 'POST', body: form });
     return unwrap(res);
   },
+
+  /**
+   * 转写之后的文字活：翻译 / 关键词。
+   * 带上 recordId，服务端会把结果直接写回那条留档 —— 这边就不用再发一次 PATCH，
+   * 也就不会和编辑器的自动保存抢同一个字段。
+   *
+   * @param {{text: string, want: string[], to?: string, from?: string, recordId?: string}} input
+   */
+  enrich: (input) => sendJson('POST', '/api/enrich', input),
 
   history: (options = {}) => {
     const params = new URLSearchParams();
@@ -96,6 +109,10 @@ export const api = {
 
   /** 录音回放的地址；notFound 时返回 '' */
   audioUrl: (id) => `/api/history/${encodeURIComponent(id)}/audio`,
+
+  /** 字幕下载地址（srt / vtt）—— 真时间戳拼的，没有就是估的，服务端会带上 x-subtitle-guessed */
+  subtitleUrl: (id, format = 'srt') =>
+    `/api/history/${encodeURIComponent(id)}/subtitle?format=${format === 'vtt' ? 'vtt' : 'srt'}`,
 
   exportUrl: (format, options = {}) => {
     const params = new URLSearchParams({ format });

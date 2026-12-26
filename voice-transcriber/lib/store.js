@@ -152,6 +152,14 @@ function createStore(options) {
     return record;
   }
 
+  /**
+   * 改一条留档。
+   *
+   * 只认 `patch` 里明确给了的字段 —— 没给的**别动**。
+   * 这条看起来废话，但页面上有三条并发的写路径（编辑器自动保存正文、
+   * 译文/关键词回来时写分析结果、说话人改名），任何一条把别的字段顺手清掉，
+   * 用户就会看到「翻译完，我改的说话人名字没了」这种莫名其妙的事。
+   */
   async function updateRecord(id, patch) {
     const current = index.get(String(id));
     if (!current) return null;
@@ -164,6 +172,12 @@ function createStore(options) {
       current.title = Record.clip(p.title.trim(), Record.LIMITS.titleChars);
     }
     if (typeof p.starred === 'boolean') current.starred = p.starred;
+    // 转写之后长出来的那几样：给了就换，给 null 就是「清掉」
+    if ('segments' in p) current.segments = Record.normalizeSegments(p.segments);
+    if ('translation' in p) current.translation = Record.normalizeTranslation(p.translation);
+    if ('keywords' in p) current.keywords = Record.normalizeKeywords(p.keywords);
+    if ('speakers' in p) current.speakers = Record.normalizeSpeakers(p.speakers);
+    if ('speakerNames' in p) current.speakerNames = Record.normalizeSpeakerNames(p.speakerNames);
     return save(current);
   }
 

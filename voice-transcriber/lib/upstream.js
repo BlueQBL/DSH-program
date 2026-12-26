@@ -267,6 +267,36 @@ function authHeaders(apiKey) {
 }
 
 /**
+ * 从上游响应里把「分句 + 时间戳」抠出来（字幕和说话人划分都靠它）。
+ *
+ * 只有 whisper 系认 verbose_json，实测 whisper-1 对 57 秒音频回了 29 段，
+ * 每段带 start / end（单位秒）。gpt-4o-transcribe / gpt-4o-mini-transcribe
+ * 加 verbose_json 是 500 + EOF，所以它们没有 segments —— 这时候返回空数组，
+ * 由调用方如实说明，而不是编一份时间轴出来。
+ *
+ * 顺手把没用的字段（tokens / avg_logprob / seek / temperature）扔掉：
+ * 一条留档里存 29 段 × 10 个字段没有意义，而且 tokens 数组很长。
+ */
+function collectSegments(data) {
+  const body = data && typeof data === 'object' ? data : {};
+  const raw = Array.isArray(body.segments)
+    ? body.segments
+    : body.data && Array.isArray(body.data.segments)
+      ? body.data.segments
+      : body.result && Array.isArray(body.result.segments)
+        ? body.result.segments
+        : [];
+  const round = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
+  return raw
+    .map((s) => ({
+      start: Math.max(0, round(s && s.start)),
+      end: Math.max(0, round(s && s.end)),
+      text: String((s && s.text) || '').replace(/\s+/g, ' ').trim(),
+    }))
+    .filter((s) => s.text && s.end > s.start);
+}
+
+/**
  * 取上游模型列表（只负责取，不负责筛）。拿不到不抛错，返回 ok:false 让上层决定。
  */
 async function listModels(config, options) {
@@ -489,6 +519,8 @@ async function transcribe(options) {
       usage: (data && data.usage) || null,
       model: o.model,
       raw: data,
+      // 分句时间戳：有就给（字幕 / 说话人划分全靠它），没有就是空数组
+      segments: collectSegments(data),
       format,
     };
   } finally {
@@ -505,9 +537,11 @@ module.exports = {
   describeStatus,
   specialMessage,
   redact,
+  authHeaders,
   listModels,
   transcribe,
   collectText,
+  collectSegments,
   describeShape,
   makeGuard,
   sleep,

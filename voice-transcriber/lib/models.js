@@ -89,6 +89,13 @@ const TRANSCRIBE_PREFERRED = [
  */
 const KNOWN_TRANSCRIBE_MODELS = ['whisper-1', 'gpt-4o-mini-transcribe', 'gpt-4o-transcribe'];
 
+/**
+ * 哪些转写模型会返回「分句 + 时间戳」（字幕、说话人划分的原料）。
+ * 实测只有 whisper 系认 verbose_json；gpt-4o-transcribe / gpt-4o-mini-transcribe
+ * 加 verbose_json 是 500 + EOF。所以一律按名字判断，别拿型号列表猜。
+ */
+const HAS_TIMESTAMPS = /^whisper/i;
+
 function isTranscribeModel(id) {
   if (typeof id !== 'string' || !id.trim()) return false;
   const name = id.trim();
@@ -416,6 +423,10 @@ function createModelRegistry(config, options) {
         note: (st && st.message) || '',
         at: (st && st.at) || 0,
         current: id === picked,
+        // 这个模型会不会返回分句时间戳 —— 字幕和说话人划分都要它。
+        // 实测只有 whisper 系认 verbose_json（gpt-4o-transcribe 加 verbose_json 直接 500）。
+        // 界面上据此提醒「挑了这个模型就没有字幕 / 说话人」，而不是等用户点了才说做不了。
+        timestamps: HAS_TIMESTAMPS.test(id),
       };
     });
   }
@@ -451,6 +462,7 @@ function createModelRegistry(config, options) {
 module.exports = {
   MODEL_LIST_TTL,
   KNOWN_TRANSCRIBE_MODELS,
+  HAS_TIMESTAMPS,
   TRANSCRIBE_HINTS,
   NOT_TRANSCRIBE,
   TRANSCRIBE_PREFERRED,

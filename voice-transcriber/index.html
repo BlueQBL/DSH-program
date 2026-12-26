@@ -94,6 +94,34 @@
       录音只在这台机器上处理：声音从麦克风进浏览器，直接发给你配置的转写模型，服务端不留副本之外的东西。
     </p>
 
+    <!--
+      录音选项：这两样都直接影响「转完之后会发生什么」，所以摆在录音键下面，
+      而不是塞进右上角那排小控件里 —— 录之前就该看见。
+    -->
+    <div class="options" id="rec-options">
+      <button type="button" class="toggle" id="stream-toggle" aria-pressed="false"
+        title="一边说一边出字：每两秒左右把刚说的那段发去转写。预览用的是切碎的音频，不如整段准 —— 停下之后仍然会用整段音频重转一次，那份才是最终稿。">
+        <span class="toggle__dot" aria-hidden="true"></span>
+        边说边识别
+      </button>
+
+      <label class="picker picker--slim" for="auto-translate">
+        <span class="picker__label">自动翻译</span>
+        <select id="auto-translate" aria-label="识别完自动翻译">
+          <option value="1">开</option>
+          <option value="0">关</option>
+        </select>
+      </label>
+
+      <span class="options__hint" id="options-hint"></span>
+    </div>
+
+    <!-- 边说边识别时字在这里滚出来（还没停下来，所以不是最终稿） -->
+    <div class="livebar" id="livebar" hidden>
+      <span class="livebar__tag" id="livebar-tag">实时</span>
+      <p class="livebar__text" id="live-text"></p>
+    </div>
+
     <dl class="facts" id="facts">
       <div class="fact">
         <dt>这段录音</dt>
@@ -112,7 +140,30 @@
 
   <!-- ── 转写稿 ───────────────────────────────────────────── -->
   <section class="draft" aria-label="转写稿">
-    <div class="sheet">
+    <!--
+      转写之后不是只剩一段文字了：译文、关键词、谁说的、字幕，各占一个页签。
+      为什么用页签而不是几块面板往下堆：这四样都能很长（一段 10 分钟的稿子，
+      字幕有一百多条），堆在一起会把录音台顶到屏幕外面去。
+    -->
+    <div class="tabs" role="tablist" aria-label="稿子的不同视图">
+      <button type="button" class="tab" role="tab" id="tab-text" aria-controls="pane-text" aria-selected="true" data-tab="text">
+        转写稿<span class="tab__badge" id="tab-text-badge" hidden></span>
+      </button>
+      <button type="button" class="tab" role="tab" id="tab-translation" aria-controls="pane-translation" aria-selected="false" data-tab="translation">
+        译文<span class="tab__badge" id="tab-translation-badge" hidden></span>
+      </button>
+      <button type="button" class="tab" role="tab" id="tab-keywords" aria-controls="pane-keywords" aria-selected="false" data-tab="keywords">
+        关键词<span class="tab__badge" id="tab-keywords-badge" hidden></span>
+      </button>
+      <button type="button" class="tab" role="tab" id="tab-speakers" aria-controls="pane-speakers" aria-selected="false" data-tab="speakers">
+        说话人<span class="tab__badge" id="tab-speakers-badge" hidden></span>
+      </button>
+      <button type="button" class="tab" role="tab" id="tab-subtitle" aria-controls="pane-subtitle" aria-selected="false" data-tab="subtitle">
+        字幕<span class="tab__badge" id="tab-subtitle-badge" hidden></span>
+      </button>
+    </div>
+
+    <div class="sheet" id="pane-text" role="tabpanel" aria-labelledby="tab-text">
       <div class="sheet__tab">
         转写稿
         <span class="sheet__badge" id="draft-badge" hidden>已编辑</span>
@@ -127,6 +178,67 @@
         <span class="sheet__count" id="char-count">0 字</span>
         <span class="sheet__saved" id="saved-state" aria-live="polite"></span>
       </div>
+    </div>
+
+    <div class="sheet" id="pane-translation" role="tabpanel" aria-labelledby="tab-translation" hidden>
+      <div class="sheet__tab">译文</div>
+      <div class="sheet__body">
+        <label class="sheet__label" for="translation-text">翻译结果（也能直接改）</label>
+        <textarea id="translation-text" rows="10" spellcheck="false"
+          placeholder="选好目标语言，识别完这里就有译文。也可以按下面那颗键再翻一次。"></textarea>
+      </div>
+      <div class="sheet__foot">
+        <span class="sheet__count" id="translation-count">0 字</span>
+        <span class="sheet__saved" id="translation-state" aria-live="polite"></span>
+      </div>
+      <div class="pane__bar">
+        <label class="picker picker--slim" for="translate-to">
+          <span class="picker__label">翻译成</span>
+          <select id="translate-to" aria-label="翻译成哪种语言"></select>
+        </label>
+        <button type="button" class="btn btn--primary" id="translate-run" disabled>翻译</button>
+        <button type="button" class="btn btn--ghost" id="translation-copy" disabled>复制</button>
+        <button type="button" class="btn btn--ghost" id="translation-download" disabled>下载 .txt</button>
+      </div>
+      <p class="pane__hint" id="translation-note"></p>
+    </div>
+
+    <div class="sheet" id="pane-keywords" role="tabpanel" aria-labelledby="tab-keywords" hidden>
+      <div class="sheet__tab">关键词</div>
+      <div class="sheet__body">
+        <div class="chips" id="keyword-list"></div>
+      </div>
+      <div class="pane__bar">
+        <button type="button" class="btn btn--primary" id="keywords-run" disabled>提取关键词</button>
+        <button type="button" class="btn btn--ghost" id="keywords-copy" disabled>复制</button>
+      </div>
+      <p class="pane__hint" id="keywords-note"></p>
+    </div>
+
+    <div class="sheet" id="pane-speakers" role="tabpanel" aria-labelledby="tab-speakers" hidden>
+      <div class="sheet__tab">
+        说话人
+        <span class="sheet__badge" id="speakers-badge" hidden>推定</span>
+      </div>
+      <div class="sheet__body">
+        <div class="turns" id="speaker-turns"></div>
+      </div>
+      <div class="pane__bar">
+        <button type="button" class="btn btn--ghost" id="speakers-copy" disabled>复制对白</button>
+      </div>
+      <p class="pane__hint" id="speakers-note"></p>
+    </div>
+
+    <div class="sheet" id="pane-subtitle" role="tabpanel" aria-labelledby="tab-subtitle" hidden>
+      <div class="sheet__tab">字幕</div>
+      <div class="sheet__body">
+        <div class="cues" id="subtitle-cues"></div>
+      </div>
+      <div class="pane__bar">
+        <a class="btn btn--ghost" id="subtitle-srt" download>下载 .srt</a>
+        <a class="btn btn--ghost" id="subtitle-vtt" download>下载 .vtt</a>
+      </div>
+      <p class="pane__hint" id="subtitle-note"></p>
     </div>
 
     <div class="draft__bar">

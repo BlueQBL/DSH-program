@@ -24,6 +24,8 @@ const Multipart = require('../lib/multipart.js');
 /* ── 假上游：照着真网关的脾气来 ─────────────────────────── */
 const GOOD_MODELS = new Set(['whisper-1', 'gpt-4o-transcribe', 'gpt-4o-mini-transcribe']);
 let upstreamCalls = [];
+/** 打到 /chat/completions 的请求体（翻译 / 关键词走这条） */
+let chatCalls = [];
 /** 打开之后，假上游对所有转写请求都回那句 EOF（模拟网关抽风） */
 let forceFail = false;
 
@@ -43,6 +45,31 @@ const fake = http.createServer(async (req, res) => {
     // 和 OpenAI-HK 一样：列表里一个语音转文字模型都没有
     return send(200, { object: 'list', data: [{ id: 'gpt-4o' }, { id: 'tts-1' }, { id: 'dall-e-3' }] });
   }
+  // 翻译 / 关键词走这条路（真网关的 /audio/translations 是 404，所以只能走对话模型）
+  if (req.url.includes('/chat/completions')) {
+    let parsed = {};
+    try {
+      parsed = JSON.parse(body.toString('utf8') || '{}');
+    } catch {
+      parsed = {};
+    }
+    chatCalls.push(parsed);
+    const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+    const system = String((messages.find((m) => m.role === 'system') || {}).content || '');
+    const user = String((messages.find((m) => m.role === 'user') || {}).content || '');
+    const content = /翻译/.test(system)
+      ? `【译文】${user}`
+      : JSON.stringify({ keywords: [{ word: '转写', weight: 9 }, { word: '会议', weight: 6 }] });
+    return send(200, {
+      model: parsed.model || 'gpt-4o-mini',
+      choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+      usage: { total_tokens: 9 },
+    });
+  }
+  if (req.url.includes('/audio/translations')) {
+    // 真网关：404 Cannot POST /v1/audio/translations
+    return send(404, { error: { message: 'Cannot POST /v1/audio/translations' } });
+  }
   if (req.url.includes('/audio/transcriptions')) {
     if (forceFail) return send(500, { error: { message: 'multipart: NextPart: EOF (fake)' } });
     let parsed = { fields: {}, files: {} };
@@ -60,11 +87,21 @@ const fake = http.createServer(async (req, res) => {
       return send(500, { error: { message: 'multipart: NextPart: EOF (fake)' } });
     }
     const kind = Audio.sniff(file.buffer).kind;
+    const seconds = Audio.wavDuration(file.buffer) || 1;
     // 把「收到多少字节、什么格式、什么语言」写进文本，测试靠它断言音频完整传到了上游
     return send(200, {
       text: `收到 ${file.buffer.length} 字节 ${kind} 音频，语种 ${parsed.fields.language || '自动'}`,
       language: 'chinese',
-      duration: 1,
+      duration: seconds,
+      // verbose_json 才有分句时间戳（真 whisper-1 会给，gpt-4o-transcribe 不给）。
+      // 故意让相邻两段重叠 0.1 秒 —— 真网关就是这样，字幕那边必须修得掉。
+      segments:
+        String(parsed.fields.response_format || 'json') === 'verbose_json'
+          ? [
+              { id: 0, start: 0, end: seconds * 0.55 + 0.1, text: '第一段' },
+              { id: 1, start: seconds * 0.55, end: seconds, text: '第二段' },
+            ]
+          : undefined,
       usage: { type: 'duration', seconds: 1 },
     });
   }
@@ -84,9 +121,11 @@ const fake = http.createServer(async (req, res) => {
   delete process.env.AI_FORCE_OFFLINE;
   delete process.env.AI_FORCE_MOCK;
   delete process.env.AI_TRANSCRIBE_MODEL;
+  delete process.env.AI_CHAT_MODEL;
   process.env.AI_BASE_URL = `http://127.0.0.1:${fakePort}/v1`;
   // 重试退避是 500/1500/3500ms，测试里没必要等它 —— 只试 1 次，行为照样能验
   process.env.AI_TRANSCRIBE_TRIES = '1';
+  process.env.AI_CHAT_TRIES = '1';
 
   const Server = require('../server.js');
   const started = await Server.start({ port: 0, banner: false, probe: false });
@@ -237,6 +276,187 @@ const fake = http.createServer(async (req, res) => {
     const tooBig = await postForm('/api/transcribe', { model: 'whisper-1' }, Buffer.alloc(25 * 1024 * 1024 + 1024), 'big.webm', 'audio/webm');
     eq(tooBig.status, 413, '超过 25MB → 413');
     has(tooBig.body.message, '25MB', '说清上限是多少');
+  });
+
+  await group('转写：把分句时间戳带回来，并据此推说话人', async () => {
+    const { body } = await postForm('/api/transcribe', { model: 'whisper-1', language: 'zh', durationSec: 2 }, WAV);
+    eq(body.timestamps, true, 'whisper-1 认 verbose_json，所以有时间戳');
+    eq(body.segments.length, 2, '两段分句');
+    eq(body.segments[0].text, '第一段', '分句文字');
+    ok(body.segments[0].end > body.segments[0].start, '分句有起止时间');
+    ok(body.speakers, '顺带推了说话人');
+    ok(Array.isArray(body.speakers.turns), '对白带回来了');
+    ok(body.speakers.turns.length >= 1, '至少一条对白');
+    eq(body.speakers.guessed === undefined, true, '回执里不带 guessed（那是落盘时打的标记）');
+    // 静音音频算不出音高 → 必须如实说，不能假装「这是一个人」
+    eq(body.speakers.confidence, 'none', '静音音频的结论只能是最低那一档');
+    has(body.speakers.note, '音高', '把为什么分不出来的原因说出来');
+    ok(body.record.segments.length === 2, '分句也存进留档了（字幕靠它）');
+    ok(body.record.speakers, '说话人结论也存进留档了');
+  });
+
+  await group('转写：模型不给时间戳时不说瞎话（gpt-4o-transcribe 就没有）', async () => {
+    const { body } = await postForm('/api/transcribe', { model: 'gpt-4o-transcribe', durationSec: 2 }, WAV);
+    eq(body.ok, true, '转写本身是成功的');
+    eq(body.timestamps, false, '没有时间戳');
+    eq(body.segments.length, 0, '分句是空的');
+    eq(body.speakers, null, '没有分句就没法分说话人（不编）');
+    eq(body.record.segments.length, 0, '留档里也是空的');
+  });
+
+  await group('实时预览（stream=1）：只回文字，绝不落档、不存音频', async () => {
+    const before = (await getJson('/api/history')).body.total;
+    const beforeAudio = fs.readdirSync(path.join(dataDir, 'audio')).length;
+    const { status, body } = await postForm('/api/transcribe', { model: 'whisper-1', stream: '1' }, WAV);
+    eq(status, 200, '200');
+    eq(body.ok, true, 'ok');
+    eq(body.stream, true, '标成 stream');
+    has(body.text, '收到', '文字照给');
+    eq(body.record, undefined, '不带 record（它没有落档）');
+    eq(body.segments, undefined, '预览不带分句（不需要，也省一次被拒的机会）');
+    eq((await getJson('/api/history')).body.total, before, '**留档数一点没变**');
+    eq(fs.readdirSync(path.join(dataDir, 'audio')).length, beforeAudio, '磁盘上的录音也没多');
+    eq(upstreamCalls.length > 0, true, '确实调了上游');
+  });
+
+  await group('翻译 / 关键词（POST /api/enrich）：转完之后的文字活', async () => {
+    chatCalls = [];
+    const written = await sendJson('POST', '/api/enrich', {
+      text: '今天天气不错，我们一起去公园散步吧',
+      want: ['translate', 'keywords'],
+      to: 'en',
+      from: 'zh',
+      recordId,
+    });
+    eq(written.status, 200, '200');
+    eq(written.body.ok, true, '信封 ok');
+    eq(written.body.live, true, '标着在线');
+    eq(written.body.translate.ok, true, '翻译成了');
+    eq(written.body.translate.to, 'en', '目标语种');
+    eq(written.body.translate.toName, '英语', '目标语种中文名');
+    has(written.body.translate.text, '【译文】', '译文回来了');
+    eq(written.body.keywords.ok, true, '关键词也成了');
+    eq(written.body.keywords.items[0].word, '转写', '关键词出来了');
+    eq(written.body.keywords.items[0].weight, 9, '权重也带回来了');
+    eq(chatCalls.length, 2, '翻译和关键词各调了一次对话模型');
+    ok(
+      chatCalls.every((c) => !('response_format' in c)),
+      '**一次都没发 response_format**（这个网关会回 400）'
+    );
+    ok(
+      chatCalls.some((c) => JSON.stringify(c).includes('英语')),
+      '提示词里写的是中文语种名'
+    );
+
+    // 带 recordId 的时候，结果要直接写回留档（页面就不用再发一次 PATCH）
+    ok(written.body.record, '把更新后的留档带回来了');
+    ok(written.body.record.translation, '译文存进留档了');
+    eq(written.body.record.translation.to, 'en', '存的是目标语种');
+    eq(written.body.record.translation.sourceChars, '今天天气不错，我们一起去公园散步吧'.length, '记下译文对的是多少字的稿子（用来提醒译文过期）');
+    eq(written.body.record.keywords.length, 2, '关键词也存了');
+    const reloaded = await getJson(`/api/history/${recordId}`);
+    ok(reloaded.body.record.translation, '重新读一遍，译文还在');
+  });
+
+  await group('翻译：原稿就是目标语言时不打上游（省一次钱），并且说清楚', async () => {
+    chatCalls = [];
+    const { body } = await sendJson('POST', '/api/enrich', {
+      text: '今天天气不错',
+      want: ['translate'],
+      to: 'zh',
+      from: 'zh',
+    });
+    eq(body.translate.ok, true, '算成功');
+    eq(body.translate.same, true, '标成同语种');
+    eq(body.translate.text, '今天天气不错', '回原文');
+    eq(chatCalls.length, 0, '**一次上游请求都没发**');
+    has(body.translate.note, '没有重复翻译', '说明白');
+  });
+
+  await group('enrich 参数不齐要 400，而不是假装成功', async () => {
+    const noText = await sendJson('POST', '/api/enrich', { text: '   ', want: ['translate'], to: 'en' });
+    eq(noText.status, 400, '空正文 → 400');
+    has(noText.body.message, '没有可处理', '说清缺什么');
+    const noWant = await sendJson('POST', '/api/enrich', { text: '你好', want: [] });
+    eq(noWant.status, 400, '没说做什么 → 400');
+    has(noWant.body.message, 'want', '把该给什么写出来');
+    const noLang = await sendJson('POST', '/api/enrich', { text: '你好', want: ['translate'], to: '' });
+    eq(noLang.status, 200, '没选语言不算请求错误（信封还是 200）');
+    eq(noLang.body.translate.ok, false, '但翻译那格是失败');
+    has(noLang.body.translate.message, '没选目标语言', '原因说得出来');
+  });
+
+  await group('字幕：真时间戳拼 SRT / VTT', async () => {
+    const srt = await fetch(`${base}/api/history/${recordId}/subtitle?format=srt`);
+    eq(srt.status, 200, '200');
+    has(srt.headers.get('content-type'), 'subrip', 'SRT 的 mime');
+    has(srt.headers.get('content-disposition'), 'attachment', '是下载');
+    eq(srt.headers.get('x-subtitle-guessed'), '0', '**不是估的**（有真时间戳）');
+    eq(srt.headers.get('x-subtitle-cues'), '2', '两条字幕');
+    const srtText = await srt.text();
+    has(srtText, '-->', '有时间轴');
+    has(srtText, '第一段', '正文在');
+    has(srtText, '00:00:00,000', '第一条从 0 开始');
+    // 假上游故意给了重叠的段（0.55s 重叠 0.1s）—— 字幕必须把它修掉
+    const times = srtText
+      .split('\n')
+      .filter((l) => l.includes('-->'))
+      .map((l) => l.split('-->').map((s) => s.trim()));
+    ok(times.length === 2, '两条时间轴');
+    not(/00:00:01,200/.test(srtText), '上一段没有压到下一段的头上');
+
+    const vtt = await fetch(`${base}/api/history/${recordId}/subtitle?format=vtt`);
+    eq(vtt.status, 200, '200');
+    has(vtt.headers.get('content-type'), 'text/vtt', 'VTT 的 mime');
+    has(await vtt.text(), 'WEBVTT', 'VTT 头在');
+
+    const none = await fetch(`${base}/api/history/v_nope_1/subtitle?format=srt`);
+    eq(none.status, 404, '没有这条记录 → 404');
+
+    const bad = await fetch(`${base}/api/history/${recordId}/subtitle?format=ass`);
+    eq(bad.status, 200, '不认识的格式退回 srt（不报错）');
+  });
+
+  await group('字幕：没有时间戳的留档就估，并且如实标出来', async () => {
+    const made = await sendJson('POST', '/api/history', {
+      record: { text: '这段话是手动存的，没有时间戳。还有第二句。', durationSec: 6 },
+    });
+    const id = made.body.record.id;
+    const res = await fetch(`${base}/api/history/${id}/subtitle?format=srt`);
+    eq(res.status, 200, '200');
+    eq(res.headers.get('x-subtitle-guessed'), '1', '**标成估的**（x-subtitle-guessed: 1）');
+    const text = await res.text();
+    has(text, '-->', '还是给出了一份能用的时间轴');
+
+    const empty = await sendJson('POST', '/api/history', { record: { text: 'x' } });
+    await sendJson('PATCH', `/api/history/${empty.body.record.id}`, { text: '' });
+    // 空正文的留档做不出字幕 —— 至少不能 200 回一个空文件
+    const blank = await fetch(`${base}/api/history/${empty.body.record.id}/subtitle?format=srt`);
+    ok([200, 400].includes(blank.status), `空正文时状态是 ${blank.status}（不会崩）`);
+    await sendJson('DELETE', `/api/history/${id}`, {});
+    await sendJson('DELETE', `/api/history/${empty.body.record.id}`, {});
+  });
+
+  await group('留档：PATCH 能改译文 / 关键词 / 说话人名字，且不会互相冲掉', async () => {
+    // 只改说话人名字，译文和关键词必须还在（页面上有三条并发的写路径）
+    const renamed = await sendJson('PATCH', `/api/history/${recordId}`, { speakerNames: { S1: '张工' } });
+    eq(renamed.status, 200, '200');
+    eq(renamed.body.record.speakerNames.S1, '张工', '名字存住了');
+    ok(renamed.body.record.translation, '**译文没被冲掉**');
+    ok(renamed.body.record.keywords.length > 0, '**关键词没被冲掉**');
+    ok(renamed.body.record.segments.length > 0, '分句也还在');
+
+    // 改译文正文
+    const edited = await sendJson('PATCH', `/api/history/${recordId}`, {
+      translation: Object.assign({}, renamed.body.record.translation, { text: '我自己改过的译文' }),
+    });
+    eq(edited.body.record.translation.text, '我自己改过的译文', '译文能改');
+    eq(edited.body.record.speakerNames.S1, '张工', '改名也没被冲掉');
+
+    // 给 null 就是「清掉」
+    const cleared = await sendJson('PATCH', `/api/history/${recordId}`, { keywords: [] });
+    eq(cleared.body.record.keywords.length, 0, '关键词能清空');
+    ok(cleared.body.record.translation, '清关键词不影响译文');
   });
 
   await group('留档：列表 / 详情', async () => {

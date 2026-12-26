@@ -209,6 +209,143 @@ const Record = require('../lib/record.js');
     ok(/^v_/.test(Record.normalizeId('')), '空 id 也会给一个新的');
   });
 
+  await group('转写之后长出来的那几样：形状再怎么乱都要存得进去', async () => {
+    // 分句
+    const segs = Record.normalizeSegments([
+      { start: 0, end: 1.23456789, text: ' 第一段 ' },
+      { start: 1, end: 1, text: '零长度' },
+      { start: 2, end: 3, text: '   ' },
+      { start: 3, end: 4, text: '第二段' },
+    ]);
+    eq(segs.length, 2, '零长度和空文本的扔掉');
+    eq(segs[0].text, '第一段', '文字去掉了首尾空格');
+    eq(segs[0].end, 1.235, '时间保留三位小数（别再存一长串浮点）');
+    eq(Record.normalizeSegments(null).length, 0, 'null 回空数组');
+    eq(Record.normalizeSegments([{ start: 'x', end: 'y', text: 'z' }]).length, 0, '时间不是数字就扔掉');
+
+    // 译文
+    const tr = Record.normalizeTranslation({ text: 'hello', to: 'en', toName: '英语', sourceChars: 5 });
+    eq(tr.to, 'en', '语种代码存住了');
+    eq(tr.toName, '英语', '语种名存住了');
+    eq(tr.sourceChars, 5, '记下译文对的是多少字的稿子');
+    ok(tr.at, '自动补了时间');
+    eq(Record.normalizeTranslation({ text: '', to: 'en' }), null, '空译文当没有');
+    eq(Record.normalizeTranslation({ text: 'hi', to: '' }), null, '没有目标语种的译文当没有');
+    eq(Record.normalizeTranslation('乱传的'), null, '不是对象就当没有');
+
+    // 关键词
+    const kw = Record.normalizeKeywords([
+      { word: '转写', weight: 9 },
+      { word: '转写', weight: 3 },
+      { word: '录音', weight: 99 },
+      { word: '', weight: 5 },
+      '字符串也认',
+    ]);
+    eq(kw.length, 3, '去重 + 扔掉空词');
+    eq(kw[0], { word: '转写', weight: 9 }, '第一个保留（后面的重复项扔了）');
+    eq(kw[1].weight, 10, '权重夹到 10');
+    eq(kw[2].word, '字符串也认', '字符串形式也收');
+    eq(Record.normalizeKeywords(undefined).length, 0, 'undefined 回空数组');
+
+    // 说话人
+    const sp = Record.normalizeSpeakers({
+      speakers: [{ id: 'S1', label: '说话人 1', f0: 118.44, seconds: 3.26, chars: 12 }],
+      turns: [{ speaker: 'S1', start: 0, end: 1.5, text: '喂' }, { speaker: 'S2', text: '' }],
+      confidence: '乱写的',
+      note: '按音高推的',
+    });
+    eq(sp.speakers.length, 1, '一个说话人');
+    eq(sp.speakers[0].f0, 118.4, '音高留一位小数');
+    eq(sp.turns.length, 1, '空对白扔掉');
+    eq(sp.guessed, true, '**存进留档时一定标着 guessed**（推定就是推定）');
+    eq(sp.confidence, 'weak', '认得的 confidence 只有三档，别的退回 weak');
+    eq(Record.normalizeSpeakers({ speakers: [] }), null, '没有说话人当没有');
+    eq(Record.normalizeSpeakers(null), null, 'null 当没有');
+
+    // 说话人名字
+    const names = Record.normalizeSpeakerNames({ S1: '张工', S2: '  李工 ', bad: 'x', S3: '' });
+    eq(names.S1, '张工', '名字存住了');
+    eq(names.S2, '李工', '首尾空格去掉');
+    eq(names.S4, undefined, '不在 S1..S9 这种形状里的键不收');
+    eq(names.bad, undefined, '乱键名不收');
+    eq(names.S3, undefined, '空名字不收');
+    eq(Object.keys(Record.normalizeSpeakerNames(null)).length, 0, 'null 回空对象');
+  });
+
+  await group('这几样存进去之后：改一个字不能把它们冲掉', async () => {
+    const store = Store.createStore({ dir: path.join(dir, 'sub'), audioDir: path.join(dir, 'sub-audio') });
+    const made = await store.create({
+      text: '一条带分析的稿子',
+      segments: [{ start: 0, end: 1, text: '第一段' }],
+      translation: { text: 'a draft with analysis', to: 'en', toName: '英语', sourceChars: 9 },
+      keywords: [{ word: '分析', weight: 8 }],
+      speakers: { speakers: [{ id: 'S1', f0: 120 }], turns: [{ speaker: 'S1', start: 0, end: 1, text: '第一段' }], confidence: 'good' },
+      speakerNames: { S1: '张工' },
+    });
+    eq(made.segments.length, 1, '分句存住了');
+    eq(made.translation.text, 'a draft with analysis', '译文存住了');
+    eq(made.keywords[0].word, '分析', '关键词存住了');
+    eq(made.speakers.speakers.length, 1, '说话人存住了');
+    eq(made.speakerNames.S1, '张工', '说话人名字存住了');
+
+    // 只改正文（页面上的自动保存就是这么发的）
+    const edited = await store.update(made.id, { text: '改了正文' });
+    eq(edited.text, '改了正文', '正文改了');
+    ok(edited.translation, '**译文没被冲掉**');
+    eq(edited.keywords.length, 1, '关键词没被冲掉');
+    eq(edited.segments.length, 1, '分句没被冲掉');
+    eq(edited.speakerNames.S1, '张工', '说话人名字没被冲掉');
+
+    // 只改说话人名字（三条并发写路径里的另一条）
+    const renamed = await store.update(made.id, { speakerNames: { S1: '李工' } });
+    eq(renamed.speakerNames.S1, '李工', '名字改了');
+    eq(renamed.text, '改了正文', '正文没被冲掉');
+
+    // 摘要里只给「有没有」和「几个」，不给全文。
+    // 注意要在这里取：下面那步会把 translation 清成 null，而 store.update 是**就地改**
+    // 同一个对象 —— 拿早先那个引用去总结，看到的是改完之后的状态。
+    const summary = Record.summarize(renamed);
+    eq(summary.segments, 1, '摘要里带分句条数');
+    eq(summary.keywords[0], '分析', '摘要里带关键词（前几个）');
+    eq(summary.translation.to, 'en', '摘要里带译文目标语种');
+    eq(summary.speakerCount, 1, '摘要里带说话人数');
+    ok(summary.excerpt.length < 200, '摘要不带正文全文');
+
+    // 给 null 就是清掉
+    const dropped = await store.update(made.id, { translation: null });
+    eq(dropped.translation, null, '译文能清掉');
+    ok(dropped.keywords.length === 1, '清译文不影响关键词');
+  });
+
+  await group('导出：译文 / 关键词 / 对白都要跟着出去', async () => {
+    const rows = [
+      Record.normalizeRecord({
+        text: '正文在这里',
+        translation: { text: 'the translation', to: 'en', toName: '英语' },
+        keywords: [{ word: '关键词甲', weight: 8 }, { word: '关键词乙', weight: 5 }],
+        speakers: {
+          speakers: [{ id: 'S1', f0: 120 }, { id: 'S2', f0: 220 }],
+          turns: [
+            { speaker: 'S1', start: 0, end: 1, text: '我先说' },
+            { speaker: 'S2', start: 1, end: 2, text: '我再说' },
+          ],
+          confidence: 'good',
+        },
+        speakerNames: { S1: '张工' },
+      }),
+    ];
+    const md = Record.exportBundle(rows, 'md').body;
+    has(md, 'the translation', 'markdown 里带译文');
+    has(md, '关键词甲', 'markdown 里带关键词');
+    has(md, '张工：我先说', 'markdown 里的对白用的是改过的名字');
+    has(md, '推定', '并且标着「推定」');
+    const txt = Record.exportBundle(rows, 'txt').body;
+    has(txt, 'the translation', '纯文本里也带译文');
+    has(txt, '关键词甲', '纯文本里也带关键词');
+    const json = JSON.parse(Record.exportBundle(rows, 'json').body);
+    eq(json[0].translation.to, 'en', 'json 导出是最全的（整条记录都在）');
+  });
+
   await group('模型状态记忆（落盘那份）', async () => {
     const file = path.join(dir, 'model-status.json');
     const s1 = await Store.createModelStatusStore({ file });

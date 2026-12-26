@@ -605,6 +605,228 @@ a { color: var(--teal); }
 }
 .draft__actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
+/* ── 录音选项（边说边识别 / 自动翻译） ─────────────────────── */
+.options {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: var(--shell-rise);
+}
+.options__hint { font-size: 11.5px; color: var(--ink-faint); }
+
+/* 开关：按下state 靠 aria-pressed 表达（无障碍），灯靠 [aria-pressed="true"] 点亮 */
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--shell);
+  color: var(--ink-soft);
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color .16s var(--ease), background .16s var(--ease), color .16s var(--ease);
+}
+.toggle:hover:not(:disabled) { border-color: var(--ink-soft); color: var(--ink); }
+.toggle:disabled { opacity: .5; cursor: not-allowed; }
+.toggle__dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--ink-faint);
+  box-shadow: inset 0 0 0 1px rgba(21, 28, 34, .25);
+  transition: background .16s var(--ease), box-shadow .16s var(--ease);
+}
+.toggle[aria-pressed="true"] {
+  border-color: var(--oxide);
+  background: var(--oxide-wash);
+  color: var(--oxide-deep);
+}
+.toggle[aria-pressed="true"] .toggle__dot {
+  background: var(--oxide-live);
+  box-shadow: 0 0 0 3px rgba(224, 104, 74, .22);
+}
+
+/* ── 边说边识别时滚字的那一条 ─────────────────────────────── */
+.livebar {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--oxide);
+  border-radius: var(--radius);
+  background: var(--window);
+  color: #dfe7ea;
+}
+.livebar__tag {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: .12em;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: var(--oxide-deep);
+  color: #f7e6df;
+}
+.livebar__text {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.75;
+  min-height: 1.75em;
+  word-break: break-word;
+}
+.livebar__text[data-tone="final"] { color: #b9c6cc; }
+
+/* ── 页签：译文 / 关键词 / 说话人 / 字幕 ───────────────────── */
+.tabs {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  padding-bottom: 2px;
+  border-bottom: 1px solid var(--line);
+}
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: 5px 5px 0 0;
+  background: none;
+  color: var(--ink-faint);
+  font-family: var(--song);
+  font-size: 13.5px;
+  letter-spacing: .1em;
+  cursor: pointer;
+  transition: color .16s var(--ease), background .16s var(--ease);
+}
+.tab:hover { color: var(--ink); background: rgba(255, 255, 255, .6); }
+.tab[aria-selected="true"] {
+  color: var(--ink);
+  background: var(--shell-rise);
+  border-color: var(--line);
+  box-shadow: inset 0 2px 0 var(--teal);
+  margin-bottom: -1px;
+  padding-bottom: 9px;
+}
+.tab__badge {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--shell-sink);
+  color: var(--ink-soft);
+}
+.tab[aria-selected="true"] .tab__badge { background: var(--teal-wash); color: var(--teal-deep); }
+
+.pane__bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 4px 16px 12px;
+}
+.pane__hint {
+  margin: 0;
+  padding: 0 16px 14px;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--ink-faint);
+}
+.pane__hint[data-tone="warn"] { color: var(--oxide-deep); }
+.pane__hint[data-tone="error"] { color: var(--danger); }
+
+.picker--slim { padding: 2px 6px 2px 9px; }
+.picker--slim select { font-size: 12.5px; max-width: 12ch; }
+
+/* ── 译文 ─────────────────────────────────────────────────── */
+#translation-text {
+  width: 100%;
+  resize: vertical;
+  min-height: 190px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: #fdfefe;
+  font-size: 15px;
+  line-height: 1.8;
+  color: var(--ink);
+  font-family: var(--hei);
+}
+#translation-text::placeholder { color: var(--ink-faint); }
+#translation-text:focus { border-color: var(--teal); outline: none; box-shadow: 0 0 0 3px var(--teal-wash); }
+
+/* ── 关键词 ───────────────────────────────────────────────── */
+.chips { display: flex; flex-wrap: wrap; gap: 8px; min-height: 64px; align-content: flex-start; }
+.chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 6px 11px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--shell);
+  font-size: 13.5px;
+  color: var(--ink);
+}
+/* 权重越高，圈越实 —— 让人一眼看出哪个词更要紧，而不是只有一堆等价的词 */
+.chip[data-weight="high"] { border-color: var(--teal); background: var(--teal-wash); }
+.chip[data-weight="mid"] { border-color: var(--brass); background: #f7f2e4; }
+.chip__weight { font-family: var(--mono); font-size: 10.5px; color: var(--ink-faint); }
+
+/* ── 说话人 ───────────────────────────────────────────────── */
+.turns { display: flex; flex-direction: column; gap: 2px; }
+.turn {
+  display: grid;
+  grid-template-columns: 96px 1fr;
+  gap: 12px;
+  padding: 9px 4px;
+  border-top: 1px solid var(--line-soft);
+}
+.turn:first-child { border-top: 0; }
+.turn__side { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.turn__name {
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--teal-deep);
+  padding: 1px 3px;
+}
+.turn__name:hover { border-color: var(--line); }
+.turn__name:focus { border-color: var(--teal); outline: none; background: #fff; }
+.turn__time { font-family: var(--mono); font-size: 10.5px; color: var(--ink-faint); padding-left: 4px; }
+.turn__text { font-size: 14.5px; line-height: 1.85; color: var(--ink); }
+.turn[data-speaker="S2"] .turn__name { color: var(--oxide-deep); }
+.turn[data-speaker="S3"] .turn__name { color: #4a4468; }
+.turn[data-speaker="S4"] .turn__name { color: #2f5d33; }
+
+/* ── 字幕 ─────────────────────────────────────────────────── */
+.cues { display: flex; flex-direction: column; gap: 2px; max-height: 420px; overflow: auto; }
+.cue {
+  display: grid;
+  grid-template-columns: 104px 1fr;
+  gap: 12px;
+  padding: 7px 4px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 14px;
+  line-height: 1.7;
+}
+.cue:first-child { border-top: 0; }
+.cue__time { font-family: var(--mono); font-size: 11px; color: var(--ink-faint); padding-top: 3px; }
+.cue__text { color: var(--ink); }
+.cue__note { font-size: 12px; color: var(--ink-faint); padding: 10px 4px; }
+
 /* ── 留档抽屉 ─────────────────────────────────────────────── */
 .scrim {
   position: fixed;

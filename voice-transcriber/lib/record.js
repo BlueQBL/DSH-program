@@ -33,6 +33,12 @@ const LIMITS = {
   limitMax: 200,
   /** 单条录音文件上限：和上游一样 25MB */
   audioBytes: 25 * 1024 * 1024,
+  /** 分句上限：12 分钟的口语大约 200 段，500 段够用；再多就是上游给了怪东西 */
+  segments: 500,
+  /** 关键词上限（enrich.js 那边还会再收一次，这里是落盘最后一道） */
+  keywords: 24,
+  /** 说话人上限 */
+  speakers: 8,
 };
 
 const SOURCES = new Set(['mic', 'upload', 'offline']);
@@ -84,6 +90,102 @@ function normalizeAudio(raw) {
   };
 }
 
+/* ── 转写之后长出来的那几样东西 ────────────────────────────────
+ *
+ * 一条留档现在除了正文，还可能带着：
+ *   segments      分句 + 时间戳（whisper-1 给的）→ 字幕和说话人划分的原料
+ *   translation   译文（翻译功能）
+ *   keywords      关键词（关键词提取）
+ *   speakers      说话人推定结果（多人对话）
+ *   speakerNames  用户给说话人改的名字
+ *
+ * 全部都要「宽进严出」：上游 / 模型给什么形状都先收下来，
+ * 存进留档的时候收成确定的形状。理由很实在 —— 这些东西来自三个不同的地方
+ * （上游 ASR、对话模型、我们自己算的），任何一个形状变了都不该让整条留档写不进去。
+ */
+
+function normalizeSegments(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .slice(0, LIMITS.segments)
+    .map((s) => ({
+      start: Math.max(0, Math.round((Number(s && s.start) || 0) * 1000) / 1000),
+      end: Math.max(0, Math.round((Number(s && s.end) || 0) * 1000) / 1000),
+      text: clip(String((s && s.text) || '').replace(/\s+/g, ' ').trim(), 400),
+    }))
+    .filter((s) => s.text && s.end > s.start);
+}
+
+function normalizeTranslation(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const text = clip(raw.text, LIMITS.textChars);
+  const to = clip(raw.to, 12);
+  if (!text.trim() || !to) return null;
+  return {
+    text,
+    to,
+    toName: clip(raw.toName, 24) || to,
+    model: clip(raw.model, 80),
+    /** 译的是多少字的稿子 —— 稿子后来改长了，界面据此提醒「译文可能过期了」 */
+    sourceChars: Math.max(0, Number(raw.sourceChars) || 0),
+    at: typeof raw.at === 'string' && raw.at ? raw.at : nowIso(),
+  };
+}
+
+function normalizeKeywords(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw.slice(0, LIMITS.keywords)) {
+    const word = clip(String(typeof item === 'string' ? item : (item && (item.word || item.keyword)) || '').trim(), 40);
+    if (!word || seen.has(word.toLowerCase())) continue;
+    seen.add(word.toLowerCase());
+    const weight = Number(item && item.weight);
+    out.push({ word, weight: Number.isFinite(weight) ? Math.max(1, Math.min(10, Math.round(weight))) : 5 });
+  }
+  return out;
+}
+
+function normalizeSpeakers(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const list = Array.isArray(raw.speakers) ? raw.speakers : [];
+  const turns = Array.isArray(raw.turns) ? raw.turns : [];
+  if (!list.length) return null;
+  return {
+    speakers: list.slice(0, LIMITS.speakers).map((sp, i) => ({
+      id: clip(sp && sp.id, 8) || `S${i + 1}`,
+      label: clip((sp && sp.label) || `说话人 ${i + 1}`, 24),
+      // 音高留着：用户问「凭什么说这是两个人」的时候，界面能把数字摆出来
+      f0: Math.max(0, Math.round((Number(sp && sp.f0) || 0) * 10) / 10),
+      seconds: Math.max(0, Math.round((Number(sp && sp.seconds) || 0) * 10) / 10),
+      chars: Math.max(0, Number(sp && sp.chars) || 0),
+    })),
+    turns: turns
+      .slice(0, LIMITS.segments)
+      .map((t) => ({
+        speaker: clip(t && t.speaker, 8) || 'S1',
+        start: Math.max(0, Math.round((Number(t && t.start) || 0) * 1000) / 1000),
+        end: Math.max(0, Math.round((Number(t && t.end) || 0) * 1000) / 1000),
+        text: clip(String((t && t.text) || '').trim(), 2000),
+      }))
+      .filter((t) => t.text),
+    confidence: ['good', 'weak', 'none'].includes(raw.confidence) ? raw.confidence : 'weak',
+    note: clip(raw.note || '', 240),
+    /** 这一份结论是**推定**的 —— 落盘时也标出来，将来没人会把它当成声纹结论 */
+    guessed: true,
+  };
+}
+
+function normalizeSpeakerNames(raw) {
+  if (!raw || typeof raw !== 'object') return {};
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const name = clip(String(value == null ? '' : value).trim(), 24);
+    if (/^S\d{1,2}$/.test(String(key)) && name) out[String(key)] = name;
+  }
+  return out;
+}
+
 function normalizeRecord(raw) {
   const input = raw && typeof raw === 'object' ? raw : {};
   const text = clip(input.text, LIMITS.textChars);
@@ -98,12 +200,22 @@ function normalizeRecord(raw) {
     edited: text !== originalRaw,
     language: clip(input.language, 12),
     languageName: clip(input.languageName, 24),
+    // whisper 自动检测出来的语种（language 是用户选的，可能是「自动」= 空）。
+    // 存它有两个用处：翻译时判断「原稿本来就是这种语言，不用翻」；
+    // 回看留档时知道当时那条到底是什么语言。
+    detectedLanguage: clip(input.detectedLanguage, 12),
     model: clip(input.model, 80),
     durationSec: Math.max(0, Math.min(3600, Number(input.durationSec) || 0)),
     audio: normalizeAudio(input.audio),
     source,
     offline: Boolean(input.offline),
     starred: Boolean(input.starred),
+    // ── 转写之后长出来的那几样 ──
+    segments: normalizeSegments(input.segments),
+    translation: normalizeTranslation(input.translation),
+    keywords: normalizeKeywords(input.keywords),
+    speakers: normalizeSpeakers(input.speakers),
+    speakerNames: normalizeSpeakerNames(input.speakerNames),
     createdAt,
     updatedAt: typeof input.updatedAt === 'string' && input.updatedAt ? input.updatedAt : createdAt,
   };
@@ -127,6 +239,11 @@ function summarize(record) {
     source: record.source,
     offline: record.offline,
     starred: record.starred,
+    // 摘要里给「有没有」和「几个」，不给全文：抽屉里一屏要放十几条
+    segments: Array.isArray(record.segments) ? record.segments.length : 0,
+    translation: record.translation ? { to: record.translation.to, toName: record.translation.toName } : null,
+    keywords: Array.isArray(record.keywords) ? record.keywords.slice(0, 6).map((k) => k.word) : [],
+    speakerCount: record.speakers && record.speakers.speakers ? record.speakers.speakers.length : 0,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
@@ -158,7 +275,12 @@ function exportBundle(records, format) {
     const body = rows
       .map((r) => {
         const head = `${r.title}\n${r.createdAt}${r.languageName ? ` · ${r.languageName}` : ''}${r.offline ? ' · 离线演示' : ''}`;
-        return `${head}\n${'-'.repeat(30)}\n${r.text}\n`;
+        const extra = [];
+        if (r.keywords && r.keywords.length) extra.push(`关键词：${r.keywords.map((k) => k.word).join('、')}`);
+        if (r.translation && r.translation.text) {
+          extra.push(`译文（${r.translation.toName}）：\n${r.translation.text}`);
+        }
+        return `${head}\n${'-'.repeat(30)}\n${r.text}\n${extra.length ? `\n${extra.join('\n')}\n` : ''}`;
       })
       .join('\n');
     return { mime: 'text/plain; charset=utf-8', ext: 'txt', body: body || '（还没有转写记录）\n' };
@@ -166,7 +288,19 @@ function exportBundle(records, format) {
   const body = rows
     .map((r) => {
       const meta = [r.createdAt, r.languageName || '自动检测', r.offline ? '离线演示' : r.model].filter(Boolean).join(' · ');
-      return `## ${r.title}\n\n_${meta}_\n\n${r.text}\n`;
+      const parts = [`## ${r.title}\n\n_${meta}_\n\n${r.text}\n`];
+      if (r.keywords && r.keywords.length) {
+        parts.push(`**关键词**：${r.keywords.map((k) => k.word).join(' · ')}\n`);
+      }
+      if (r.translation && r.translation.text) {
+        parts.push(`### 译文（${r.translation.toName}）\n\n${r.translation.text}\n`);
+      }
+      if (r.speakers && r.speakers.turns && r.speakers.turns.length) {
+        const names = r.speakerNames || {};
+        const lines = r.speakers.turns.map((t) => `${names[t.speaker] || t.speaker}：${t.text}`);
+        parts.push(`### 说话人（推定）\n\n${lines.join('\n')}\n`);
+      }
+      return parts.join('\n');
     })
     .join('\n---\n\n');
   return { mime: 'text/markdown; charset=utf-8', ext: 'md', body: `# 拾音 · 语音转写留档（${when}）\n\n${body}` || '（还没有转写记录）\n' };
@@ -181,6 +315,11 @@ module.exports = {
   randomSuffix,
   normalizeId,
   titleFromText,
+  normalizeSegments,
+  normalizeTranslation,
+  normalizeKeywords,
+  normalizeSpeakers,
+  normalizeSpeakerNames,
   normalizeRecord,
   summarize,
   sortByUpdated,

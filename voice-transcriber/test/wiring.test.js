@@ -10,7 +10,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { eq, ok, not, group, report } = require('./harness.js');
+const { eq, ok, not, has, group, report } = require('./harness.js');
 
 const ROOT = path.join(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -246,6 +246,138 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
     const realLength = 51;
     const fakeKeys = ['hk-testkey-123456', 'hk-fake-shot', 'hk-abcdef123456', 'sk-should-not-win'];
     ok(fakeKeys.every((k) => k.length < realLength - 10), '测试用的假 Key 明显短于真 Key（一眼能看出不是真的）');
+  });
+
+  await group('这五个新功能：每一件的两头都接上了', async () => {
+    // ① 翻译 + 关键词：前端 → api.js → server.js → enrich.js → chat.js
+    ok(/enrich:\s*\(input\)\s*=>\s*sendJson\('POST', '\/api\/enrich'/.test(apiJs), 'api.js 有 enrich()');
+    ok(serverJs.includes("'/api/enrich'"), 'server.js 有 /api/enrich 这条路由');
+    ok(/async function handleEnrich/.test(serverJs), '有 handleEnrich 这个处理函数');
+    ok(/Enrich\.run\(/.test(serverJs), 'server.js 真的调了 Enrich.run');
+    ok(/Chat\.pickChatModels\(/.test(serverJs), '对话模型是现挑的（列表会变，不能写死）');
+    ok(appJs.includes('api.enrich('), 'app.js 调了 api.enrich');
+
+    // ② 实时识别：录音器要给能切的采样，页面上要有一条滚字的带子
+    ok(/createScriptProcessor/.test(recorderJs), 'recorder.js 用 ScriptProcessor 攒 PCM（实时识别的地基）');
+    ok(/export function wavFromPcm/.test(recorderJs), 'recorder.js 能把 PCM 包成 WAV');
+    ok(/pcmRange/.test(recorderJs), 'recorder.js 能按范围取采样（分块靠它）');
+    ok(/recorder\.setStreaming\(/.test(appJs), 'app.js 会告诉录音器要不要那一路');
+    ok(/function streamTick/.test(appJs), 'app.js 有分块的 tick');
+    ok(/stream:\s*true/.test(appJs), 'app.js 发分块时带 stream:true');
+    ok(apiJs.includes("form.append('stream', '1')"), 'api.js 把 stream 放进表单');
+    ok(serverJs.includes('streamMode'), 'server.js 认 stream 这个开关');
+    ok(/if \(streamMode\) \{\s*\n\s*return json\(res, 200, \{\s*\n\s*ok: true,\s*\n\s*stream: true/.test(serverJs),
+      'server.js 在 stream 模式下提前返回（不落档）');
+    // 预览不许进编辑器 —— 进了就是「最终稿和预览混在一起」的开始
+    ok(/function appendLive[\s\S]{0,400}el\.liveText\.textContent/.test(appJs), '实时文字只写到那条带子上');
+    not(/appendLive[\s\S]{0,200}el\.editor\.value\s*=/.test(appJs), '实时文字绝不写进编辑器（那份要留给最终稿）');
+
+    // ③ 字幕：前端 → api.js → server.js → subtitle.js
+    ok(/subtitleUrl:/.test(apiJs), 'api.js 有 subtitleUrl');
+    ok(serverJs.includes("sub === 'subtitle'"), 'server.js 认 /api/history/:id/subtitle');
+    ok(/Subtitle\.build\(/.test(serverJs), 'server.js 用 Subtitle.build 生成字幕');
+    ok(appJs.includes('api.subtitleUrl('), 'app.js 用了 subtitleUrl');
+
+    // ④ 说话人：转写那条路上顺手算的，不额外加一次请求
+    ok(/Speakers\.analyse\(/.test(serverJs), 'server.js 调了 Speakers.analyse');
+    ok(read('lib/record.js').includes('normalizeSegments'), 'record.js 会把分句规范化后存下来');
+  });
+
+  await group('这四个新功能的「不假装」规矩（都是写在代码里的实话）', async () => {
+    const subtitleJs = read('lib/subtitle.js');
+    const speakersJs = read('lib/speakers.js');
+    const chatJs = read('lib/chat.js');
+
+    // 说话人：必须点明不是声纹识别
+    has(speakersJs, '不是声纹识别', 'speakers.js 写清了这不是声纹识别');
+    has(speakersJs, 'gpt-4o-transcribe-diarize', '把「试过 diarize 模型但平台没这个模型」记下来了');
+    has(speakersJs, '价格尚未', '连同那句 400 的原文');
+    ok(/guessed: true/.test(read('lib/record.js')), '存进留档时标着 guessed（推定）');
+    ok(/shy|confidence/.test(speakersJs), '有 confidence 这么一档，不是一律说「准」');
+
+    // 字幕：没有真时间戳就估，估的必须标出来
+    has(subtitleJs, 'guessed = true', 'subtitle.js 会标成估的');
+    has(subtitleJs, '不是真时间戳', '代码里写清了估的时间轴不是真时间戳');
+    has(subtitleJs, 'response_format=srt', '把「上游不认 srt 所以自己拼」记下来了');
+    ok(serverJs.includes("'x-subtitle-guessed'"), '响应头里带 x-subtitle-guessed（外面也看得出来）');
+
+    // 对话模型：绝不发 response_format（这个网关会 400）
+    // 注意要比对的是**去掉注释之后的代码**：文件头里专门写着为什么不用它，
+    // 那几行注释里必然出现 response_format 这个词。
+    const stripComments = (text) => String(text).replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+    has(chatJs, 'json_object', 'chat.js 记着这个网关对 json_object 的 400');
+    not(/response_format/.test(stripComments(chatJs)), 'chat.js 的代码里根本没有 response_format（只有注释里解释为什么不用）');
+    ok(/parseJsonLoose/.test(read('lib/enrich.js')), 'enrich.js 自己宽松解析 JSON（不指望模型听话）');
+
+    // 翻译不走 /audio/translations（这个网关 404）
+    has(chatJs, '/audio/translations', 'chat.js 记着那个接口在网关上是 404');
+    not(/audio\/translations/.test(stripComments(serverJs)), 'server.js 没去调 /audio/translations');
+  });
+
+  await group('页签和面板必须成对（少一个就是点了没反应）', async () => {
+    const tabs = Array.from(html.matchAll(/data-tab="([^"]+)"/g)).map((m) => m[1]);
+    ok(tabs.length >= 5, `有 ${tabs.length} 个页签`);
+    for (const name of tabs) {
+      ok(htmlIds.has(`pane-${name}`), `页签 ${name} 对应的面板 pane-${name} 在 index.html 里`);
+      ok(htmlIds.has(`tab-${name}`), `页签按钮自己有 id（tab-${name}）`);
+      ok(htmlIds.has(`tab-${name}-badge`), `页签角标 tab-${name}-badge 在`);
+      ok(appJs.includes(`'${name}'`), `app.js 也知道 ${name} 这个页签`);
+    }
+    // switchTab 里那张清单要和 HTML 对得上
+    const listed = /const panes = \[([^\]]+)\]/.exec(appJs);
+    ok(listed, 'switchTab 里有一张页签清单');
+    const inJs = listed[1].split(',').map((s) => s.trim().replace(/^'|'$/g, '')).filter(Boolean);
+    eq(inJs.slice().sort(), Array.from(new Set(tabs)).sort(), 'app.js 的页签清单和 index.html 里的一模一样');
+    // 非默认页签一开始必须是 hidden 的（不然进来五个面板全摊开）
+    for (const name of tabs) {
+      if (name === 'text') continue;
+      ok(new RegExp(`id="pane-${name}"[^>]*\\bhidden\\b`).test(html), `pane-${name} 一上来是 hidden 的`);
+    }
+  });
+
+  await group('新加的元素 id 在两边都对得上（前端取得到、HTML 里有）', async () => {
+    const want = [
+      'stream-toggle', 'auto-translate', 'options-hint', 'livebar', 'live-text', 'livebar-tag',
+      'translate-to', 'translation-text', 'translation-count', 'translation-state', 'translation-note',
+      'translate-run', 'translation-copy', 'translation-download',
+      'keyword-list', 'keywords-run', 'keywords-copy', 'keywords-note',
+      'speaker-turns', 'speakers-copy', 'speakers-note', 'speakers-badge',
+      'subtitle-cues', 'subtitle-note', 'subtitle-srt', 'subtitle-vtt',
+    ];
+    for (const id of want) {
+      ok(htmlIds.has(id), `index.html 里有 ${id}`);
+      ok(appJs.includes(`$('${id}')`), `app.js 取了 ${id}`);
+    }
+    // 新的按钮 id 都得在 app.js 里绑上事件（不然就是个摆设）
+    for (const id of ['stream-toggle', 'auto-translate', 'translate-to', 'translate-run', 'keywords-run', 'keywords-copy', 'speakers-copy', 'translation-copy', 'translation-download']) {
+      const camel = id.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      ok(new RegExp(`el\\.${camel}\\.addEventListener\\(`).test(appJs), `${id} 绑了事件处理`);
+    }
+  });
+
+  await group('「开一条新的」的判据只有一处：稿子里有字就该在', async () => {
+    // 用户报回来的问题：转完之后这个键不见了，想新开一条只能去按录音键。
+    // 根因是它只在「从留档载入一条」之后才被设成可见（藏在 loadRecordIntoEditor 里），
+    // 判据由「稿子从哪儿来」决定 —— 那个判据是错的，应该是「现在有没有东西要清」。
+    const fn = /function updateDraftButtons[\s\S]*?\n}/.exec(appJs);
+    ok(fn, '有 updateDraftButtons 这个统一入口');
+    has(fn[0], 'el.newSession.hidden = !hasText', '判据是「稿子里有字」');
+    has(fn[0], 'const hasText = Boolean(el.editor.value.trim())', '有字 = 去空白之后非空');
+
+    // 除了这一处，别的地方不许再单独开关它（两处各管一半就会再次「某个状态下不见了」）
+    const writes = Array.from(appJs.matchAll(/newSession\.hidden\s*=/g)).length;
+    eq(writes, 1, `整个 app.js 里只有一处写 newSession.hidden（实际 ${writes} 处）`);
+
+    // 三个「稿子会变」的入口都要走到 updateDraftButtons（不然某个入口下按钮不会跟着变）
+    has(appJs, 'function resetDraft', '有 resetDraft');
+    const reset = /function resetDraft[\s\S]*?\n}/.exec(appJs)[0];
+    has(reset, 'updateDraftButtons()', '清稿子的时候会刷按钮');
+    const apply = /async function applyTranscript[\s\S]*?\n}/.exec(appJs)[0];
+    has(apply, 'updateDraftButtons()', '转写完会刷按钮（所以刚录完就有「开一条新的」）');
+    const load = /function loadRecordIntoEditor[\s\S]*?\n}/.exec(appJs)[0];
+    has(load, 'updateDraftButtons()', '载入留档时也会刷按钮');
+    ok(/el\.editor\.addEventListener\('input', onEditorInput\)/.test(appJs) && /function onEditorInput[\s\S]{0,300}updateDraftButtons\(\)/.test(appJs),
+      '手打文字也会刷按钮（没录过音、纯打字也有）');
   });
 
   await group('默认端口不和仓库里别的项目撞', async () => {

@@ -1,10 +1,15 @@
 /*!
  * 拾音 · 语音转写台 —— 服务端（server.js）
  *
- * 零依赖：只做三件事。
+ * 零依赖：只做这几件事。
  *   1. 托管 index.html / css / js（静态文件）
  *   2. /api/transcribe 把浏览器录下来的音频转给上游模型，换成文字（有 Key 走上游，没 Key 走离线演示）
- *   3. /api/models 筛出「能语音转文字」的模型并实测可用性；/api/history 留档；/api/languages 语种表
+ *      —— 同一个接口还兼两件事：
+ *         · `stream=1`（实时识别的分段预览）：只回文字，**不落档、不存音频**
+ *         · 顺手把分句时间戳带回来（whisper 系才有），并用它推说话人（lib/speakers.js）
+ *   3. /api/enrich 把转写稿交给对话模型：翻译 / 提关键词
+ *   4. /api/history/:id/subtitle 生成 .srt / .vtt（有真时间戳用真的，没有就估并说明）
+ *   5. /api/models 筛出「能语音转文字」的模型并实测可用性；/api/history 留档；/api/languages 语种表
  *
  * 录音本身**完全在浏览器里做**（MediaRecorder，不装任何库），服务端只收结果。
  *
@@ -25,6 +30,10 @@ const Languages = require('./lib/languages.js');
 const Record = require('./lib/record.js');
 const Store = require('./lib/store.js');
 const Offline = require('./lib/offline.js');
+const Chat = require('./lib/chat.js');
+const Enrich = require('./lib/enrich.js');
+const Subtitle = require('./lib/subtitle.js');
+const Speakers = require('./lib/speakers.js');
 
 const ROOT = __dirname;
 const APP = { id: 'voice-transcriber', name: '拾音', subtitle: '语音转写台' };
@@ -193,6 +202,17 @@ async function handleTranscribe(req, res) {
   const durationSec = Number(fields.durationSec) || 0;
   const source = ['mic', 'upload'].includes(fields.source) ? fields.source : durationSec > 0 ? 'mic' : 'upload';
 
+  /**
+   * 实时识别的「分段预览」。
+   *
+   * 这个网关没有流式 ASR（没有 websocket / realtime 接口，只有一次性 POST），
+   * 所以「边说边识别」是这么做的：浏览器把已经说出来的那几秒切成一小段 WAV 发过来，
+   * 我们只回文字。**不落档、不存音频** —— 一分钟的录音会发二三十次，
+   * 每次存一条留档的话，抽屉里立刻就是一片垃圾。
+   * 最终稿还是要靠停下来之后整段转一次（见 js/app.js 的收尾流程）。
+   */
+  const streamMode = ['1', 'true', 'yes', 'on'].includes(String(fields.stream == null ? '' : fields.stream).trim().toLowerCase());
+
   let result;
   if (!config.live) {
     result = Offline.transcribe({
@@ -215,9 +235,14 @@ async function handleTranscribe(req, res) {
           mime: mimeForUpstream,
           language: wantedLanguage,
           prompt,
-          // 只有 whisper 系认 verbose_json（认的话能顺便拿到自动检测出的语种和时长）。
+          // 只有 whisper 系认 verbose_json（认的话能顺便拿到自动检测出的语种和时长，
+          // **还有分句时间戳** —— 字幕和说话人划分全靠它）。
           // 认不得会自动退回 json 重试一次，见 upstream.transcribe。
-          responseFormat: /^whisper/i.test(resolved.model) ? 'verbose_json' : 'json',
+          // 实时预览不需要时间戳，一律 json：省一次「verbose_json 被拒再重发」的机会。
+          responseFormat: !streamMode && /^whisper/i.test(resolved.model) ? 'verbose_json' : 'json',
+          // 预览块只试一次：重试的 5 秒退避会让实时预览越积越多，而预览本来就只是预览，
+          // 掉了的块最终稿会补回来（最终稿是整段转的）。
+          tries: streamMode ? 1 : undefined,
           log: (line) => console.log('  ' + line),
         });
         const detected = Languages.normalizeLanguage(out.language);
@@ -229,6 +254,7 @@ async function handleTranscribe(req, res) {
           model: resolved.model,
           offline: false,
           usage: out.usage,
+          segments: out.segments || [],
           note: resolved.note || '',
         };
       } catch (err) {
@@ -242,9 +268,45 @@ async function handleTranscribe(req, res) {
           message,
           model: resolved.model,
           retryable,
+          stream: streamMode,
           hint: /模型|网关|定价/.test(message) ? '换一个检测通过的模型再试' : '',
         });
       }
+    }
+  }
+
+  // 实时预览就到此为止：不落档、不存音频
+  if (streamMode) {
+    return json(res, 200, {
+      ok: true,
+      stream: true,
+      text: result.text,
+      model: result.model,
+      language: result.language,
+      durationSec: result.duration || durationSec,
+      offline: Boolean(result.offline),
+      note: result.note || '',
+    });
+  }
+
+  // 分句时间戳（只有 whisper 系给）：
+  //   · 直接存进留档 → 字幕用
+  //   · 顺手拿去推说话人（音高 + 停顿，见 lib/speakers.js；这是推定，不是声纹）
+  // 拿不到 segments 就两样都没有 —— 如实说，不编一份时间轴出来。
+  const segments = Array.isArray(result.segments) ? result.segments : [];
+  let speakers = null;
+  let speakerNote = '';
+  if (segments.length) {
+    const out = Speakers.analyse({ segments, buffer, maxSpeakers: 3 });
+    if (out.ok) {
+      speakers = {
+        speakers: out.speakers,
+        turns: out.turns,
+        confidence: out.confidence,
+        note: out.note,
+      };
+    } else {
+      speakerNote = out.message;
     }
   }
 
@@ -262,6 +324,8 @@ async function handleTranscribe(req, res) {
       durationSec: result.duration || durationSec,
       source,
       offline: Boolean(result.offline),
+      segments,
+      speakers,
       createdAt: Record.nowIso(),
     });
     const saved = await history.saveAudio(draft.id, buffer, sniffed.kind === 'unknown' ? 'webm' : sniffed.ext);
@@ -284,9 +348,108 @@ async function handleTranscribe(req, res) {
     usage: result.usage || null,
     offline: Boolean(result.offline),
     note: result.note || '',
+    // 分句时间戳 + 说话人推定（没有就是空，界面上会说明为什么没有）
+    segments,
+    timestamps: segments.length > 0,
+    speakers,
+    speakerNote,
     audio: record && record.audio ? record.audio : null,
     record,
   });
+}
+
+/* ── 转写之后的文字活：翻译 / 关键词 ───────────────────────────
+ *
+ * POST /api/enrich  { text, want: ['translate','keywords'], to, recordId, model }
+ *
+ * 为什么单独一个接口，而不是塞进 /api/transcribe 里：
+ *   · 转写 7 秒、翻译 8 秒 —— 合成一个请求，用户要盯着空白的稿子等 15 秒才看见第一个字。
+ *     分开之后文字先落地（能看、能改），译文随后自己补上来。
+ *   · 失败也要分开算：网关抽风导致翻译失败，不该连刚转出来的文字都看不到。
+ *
+ * 带 recordId 就把结果直接写回那条留档 —— 页面那边不用再发一次 PATCH，
+ * 也就不会和编辑器的自动保存抢同一个字段。
+ */
+async function handleEnrich(req, res) {
+  const body = await readBody(req).catch(() => ({}));
+  const text = String(body.text == null ? '' : body.text);
+  const want = Array.isArray(body.want) ? body.want : [];
+  if (!text.trim()) return json(res, 400, { ok: false, message: '没有可处理的正文' });
+  if (!want.length) return json(res, 400, { ok: false, message: '没说要做哪件事：want 里要有 translate 或 keywords' });
+
+  const candidates = Chat.pickChatModels(models.cache.all, process.env.AI_CHAT_MODEL);
+  const out = await Enrich.run({
+    text,
+    want,
+    to: body.to,
+    from: body.from || body.language,
+    live: config.live,
+    reason: config.reason,
+    model: body.model,
+    candidates,
+    apiKey: config.apiKey,
+    baseUrl: config.baseUrl,
+    log: (line) => console.log('  ' + line),
+  });
+
+  // 写回留档（只有成功了才写；没成功就留着上一次的结果，别把好的清掉）
+  let record = null;
+  const id = String(body.recordId || '').trim();
+  if (id) {
+    const patch = {};
+    if (out.translate && out.translate.ok && out.translate.text) {
+      patch.translation = {
+        text: out.translate.text,
+        to: out.translate.to,
+        toName: out.translate.toName,
+        model: out.translate.model || out.model || '',
+        sourceChars: text.length,
+        at: Record.nowIso(),
+      };
+    }
+    if (out.keywords && out.keywords.ok && out.keywords.items.length) {
+      patch.keywords = out.keywords.items;
+    }
+    if (Object.keys(patch).length) {
+      try {
+        record = await history.update(id, patch);
+      } catch (err) {
+        console.error('[history] 译文 / 关键词没存上：', err && err.message);
+      }
+    }
+  }
+
+  return json(res, 200, Object.assign({}, out, { record, candidates: candidates.slice(0, 3) }));
+}
+
+/* ── 字幕 ─────────────────────────────────────────────────
+ *
+ * GET /api/history/:id/subtitle?format=srt|vtt
+ *
+ * 真时间戳（whisper 的 segments）→ 用真的；
+ * 没有（gpt-4o-transcribe 不给时间戳）→ 按字数平均估，并在 note 里说明。
+ * 这两种在界面上是不同的说法，导出的时候也一样 —— 不能让人拿一份估的时间轴去对帧。
+ */
+async function handleSubtitle(res, id, url) {
+  const record = await history.get(id);
+  if (!record) return json(res, 404, { ok: false, message: '这条转写已经不在了' });
+  const format = url.searchParams.get('format') === 'vtt' ? 'vtt' : 'srt';
+  const out = Subtitle.build({
+    segments: record.segments,
+    text: record.text,
+    durationSec: record.durationSec,
+    format,
+  });
+  if (!out.body) return json(res, 400, { ok: false, message: out.note || '这条没有可做成字幕的内容' });
+  const name = `subtitle-${record.id}.${out.ext}`;
+  res.writeHead(200, {
+    'content-type': out.mime,
+    'content-disposition': `attachment; filename="${name}"`,
+    'cache-control': 'no-store',
+    'x-subtitle-guessed': out.guessed ? '1' : '0',
+    'x-subtitle-cues': String(out.cues),
+  });
+  res.end(out.body);
 }
 
 /* ── 模型 ─────────────────────────────────────────────────
@@ -409,6 +572,11 @@ async function handleHistory(req, res, url, method) {
     });
     fs.createReadStream(file).pipe(res);
     return;
+  }
+
+  // 字幕：/api/history/:id/subtitle?format=srt|vtt
+  if (method === 'GET' && id && sub === 'subtitle') {
+    return handleSubtitle(res, id, url);
   }
 
   if (method === 'GET' && id) {
@@ -554,15 +722,34 @@ const server = http.createServer(async (req, res) => {
         limitMB: Math.round(Audio.LIMITS.maxBytes / 1024 / 1024),
         languages: Languages.LANGUAGES.length,
         history: { count: await history.count() },
+        // 转写之外还能做什么：翻译 / 关键词要走对话模型，实时预览只靠转写接口本身
+        features: {
+          translate: config.live,
+          keywords: config.live,
+          streaming: true,
+          speakers: true,
+          subtitles: true,
+        },
+        chat: {
+          live: config.live,
+          model: config.live ? Chat.pickChatModels(models.cache.all, process.env.AI_CHAT_MODEL)[0] : '',
+          note: config.live ? '' : '没接入模型：翻译和关键词提取都用不了，其余功能照常',
+        },
       });
     }
     if (url.pathname === '/api/languages' && method === 'GET') {
-      return json(res, 200, { ok: true, languages: Languages.forUi() });
+      return json(res, 200, {
+        ok: true,
+        languages: Languages.forUi(),
+        // 翻译的目标语言就是同一张表，去掉「自动检测」那一项
+        targets: Languages.forUi().filter((l) => l.code),
+      });
     }
     if (url.pathname === '/api/models' && method === 'GET') return handleModels(req, res, url);
     if (url.pathname === '/api/models/verify' && method === 'POST') return handleVerify(req, res);
     if (url.pathname === '/api/models/probe' && method === 'GET') return handleProbe(req, res, url);
     if (url.pathname === '/api/transcribe' && method === 'POST') return handleTranscribe(req, res);
+    if (url.pathname === '/api/enrich' && method === 'POST') return handleEnrich(req, res);
     if (url.pathname === '/api/history' || url.pathname.startsWith('/api/history/')) {
       return handleHistory(req, res, url, method);
     }
@@ -589,6 +776,8 @@ function banner(actualPort) {
     console.log(`  转写方式：已接入上游模型（Key 来自 ${config.keyFrom}），默认用 ${config.transcribeModel}`);
     console.log(`  上游地址：${config.baseUrl}`);
     console.log('  正在后台用 1 秒静音探针检测队列里的模型，界面上的模型下拉框会标出检测结果');
+    const chatModel = Chat.pickChatModels(models.cache.all, process.env.AI_CHAT_MODEL)[0];
+    console.log(`  翻译 / 关键词：走对话模型（${chatModel}）；实时识别靠分段转写（这个网关没有流式接口）`);
   } else {
     console.log(`  转写方式：${config.reason}`);
     console.log('  接入真实模型：设置 OPENAI_HK_API_KEY 或 OPENAI_API_KEY 后重启');

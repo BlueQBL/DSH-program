@@ -15,6 +15,18 @@
  *   2. **失败之后录音还留着。** 上一次的音频 blob 存在内存里，转写失败不用重录，
  *      点「重试转写」再发一遍就是了 —— 这个网关的 500 是间歇性的，
  *      重试是个日常动作，不是异常。
+ *
+ * ── 转写之后还有四件事 ────────────────────────────────────────
+ *
+ *   边说边识别（录音时每两秒发一小段去转写，字滚在录音台上）
+ *   翻译（识别完自动翻 / 也能按语言重翻）
+ *   关键词（对话模型抽）
+ *   说话人（按音高 + 停顿推，**不是**声纹）/ 字幕（真时间戳拼 SRT / VTT）
+ *
+ * 这四件事有一条共同的规矩：**它们都不是「不做就转不了」的东西**。
+ * 所以每一个都自己带 ok / 失败原因，任何一个挂了，稿子和留档照常能用。
+ * 界面上写「没做成」的那句话必须具体到原因 —— 别让用户对着一个
+ * 灰掉的按钮猜是没配 Key、没选语言、还是模型不支持。
  */
 import { api } from './api.js';
 import {
@@ -23,11 +35,14 @@ import {
   prepareAudio,
   formatTime,
   formatBytes,
+  wavFromPcm,
+  rmsOf,
+  PCM_RATE,
   MAX_SECONDS,
 } from './recorder.js';
 
 const $ = (id) => document.getElementById(id);
-const STORE_KEY = { lang: 'vt.lang', model: 'vt.model' };
+const STORE_KEY = { lang: 'vt.lang', model: 'vt.model', stream: 'vt.stream', autoTranslate: 'vt.autoTranslate', translateTo: 'vt.translateTo' };
 
 const el = {};
 const state = {
@@ -53,6 +68,26 @@ const state = {
   pollHandle: 0,
   historyOpen: false,
   support: { ok: true, reason: '' },
+  // ── 转写之后长出来的那几样（和留档里的字段一一对应） ──
+  segments: [], // 分句 + 时间戳（只有 whisper 系给）
+  speakers: null, // 说话人推定结果
+  speakerNames: {}, // 用户改的名字
+  keywords: [], // [{word, weight}]
+  keywordsNote: '',
+  keywordsTone: '',
+  translateNote: '',
+  translateTone: '',
+  translation: null, // {text, to, toName, model, sourceChars, at}
+  sourceLanguage: '', // 稿子本身是什么语言（翻译时的「从」）
+  editorChars: 0,
+  tab: 'text',
+  // ── 边说边识别 ──
+  streamOn: false,
+  stream: null, // 这一次录音的分段队列（见 startStreaming）
+  liveText: '',
+  autoTranslate: true,
+  translateTo: 'en',
+  targets: [], // 可选的翻译目标语言
 };
 
 /* ── 小工具 ─────────────────────────────────────────────── */
@@ -169,6 +204,115 @@ const recorder = createRecorder({
   },
 });
 
+/* ── 边说边识别 ───────────────────────────────────────────────
+ *
+ * 这个网关**没有流式接口**（没有 websocket、没有 realtime，只有一次性 POST），
+ * 所以「边说边出字」只能这么做：录音的时候一边攒没压缩过的采样，
+ * 一边每两秒左右把「刚说的那一段」切出来包成 WAV 发去转写，把字滚到录音台上。
+ *
+ * 三条和「别把预览当定稿」有关的规矩：
+ *
+ *   1. **预览不是最终稿。** 切块的音频没有上下文，开头几个字经常丢，句子也会断在
+ *      半截。所以停下来之后**仍然用整段音频重转一次**，那一份才进稿子、进留档。
+ *      代价是这段音频被转了两遍（大约多花一份钱）—— 换来的是「说到一半就能看见
+ *      自己说了什么」和「最终稿和没有这个功能时一样准」。值。
+ *   2. **分块只试一次，失败了就当没发生。** 这个网关的 500 是间歇性的，正常转写
+ *      我们会退避重试 4 次（最多多等 5.5 秒）。预览不行 —— 一重试队列就堵了。
+ *      掉了的块最终稿会补回来，所以失败只是少显示一句，不是错。
+ *   3. **全是静音的块直接扔掉，不发。** 用户在想事情的那几秒不该花钱，
+ *      更不该让 whisper 对着静音编出一句「谢谢观看」来（它真会）。
+ */
+const STREAM = {
+  tickMs: 700, // 多久看一次「够不够发一段」
+  minMs: 1600, // 攒够这么久才发（太短没有上下文，准头太差）
+  maxMs: 5200, // 全是静音攒到这么久就整段丢掉
+  minRms: 0.006, // 低于这个当「这会儿没人说话」
+  promptChars: 200, // 把上一段的尾巴喂回去当上下文（流式 ASR 的老办法）
+};
+
+/** 把上一段实时文字的尾巴当 prompt：让下一块知道前文说到哪了 */
+function liveTail() {
+  const text = state.liveText || '';
+  if (!text) return '';
+  return text.length > STREAM.promptChars ? text.slice(-STREAM.promptChars) : text;
+}
+
+function appendLive(text) {
+  const piece = String(text || '').trim();
+  if (!piece) return;
+  const needsSpace = /[A-Za-z0-9.,;:!?]$/.test(state.liveText) && /^[A-Za-z0-9]/.test(piece);
+  state.liveText = `${state.liveText}${state.liveText && needsSpace ? ' ' : ''}${piece}`;
+  el.liveText.textContent = state.liveText;
+}
+
+function startStreaming() {
+  stopStreaming();
+  if (!state.streamOn) return;
+  const st = { busy: false, lastSent: 0, chunks: 0, failed: 0, dropped: 0 };
+  state.stream = st;
+  state.liveText = '';
+  el.liveText.textContent = '';
+  el.livebar.hidden = false;
+  el.livebar.dataset.tone = 'listening';
+  el.livebarTag.textContent = '实时';
+  st.timer = setInterval(() => {
+    streamTick(st);
+  }, STREAM.tickMs);
+}
+
+function stopStreaming() {
+  const st = state.stream;
+  if (st && st.timer) clearInterval(st.timer);
+  state.stream = null;
+}
+
+/** 把「还没发出去的那段」发掉；返回有没有真的发 */
+async function streamTick(st) {
+  if (!st || st !== state.stream || st.busy || state.phase !== 'recording') return;
+  if (!recorder.hasPcm) return;
+  const totalSec = recorder.pcmSeconds;
+  const pendingMs = (totalSec - st.lastSent) * 1000;
+  if (pendingMs < STREAM.minMs) return;
+
+  const from = Math.round(st.lastSent * PCM_RATE);
+  const to = Math.round(totalSec * PCM_RATE);
+  const slice = recorder.pcmRange(from, to);
+  if (!slice.length) return;
+
+  if (rmsOf(slice) < STREAM.minRms) {
+    // 这一段没人在说话。攒一会儿就可以整段扔掉，省一次请求
+    if (pendingMs >= STREAM.maxMs) {
+      st.lastSent = totalSec;
+      st.dropped += 1;
+    }
+    return;
+  }
+
+  st.busy = true;
+  st.lastSent = totalSec;
+  const session = st;
+  try {
+    const out = await api.transcribe({
+      blob: wavFromPcm(slice, PCM_RATE),
+      filename: 'chunk.wav',
+      model: state.model,
+      language: state.language,
+      prompt: liveTail(),
+      stream: true,
+    });
+    // 换了一轮录音之后，这一段迟到的结果不能滚进新的那轮去
+    if (state.stream === session) {
+      appendLive(out.text);
+      session.chunks += 1;
+    }
+  } catch {
+    // 预览失败不吵人：掉了的那句最终稿会补回来（见文件头第 2 条）
+    session.failed += 1;
+  } finally {
+    session.busy = false;
+  }
+}
+
 /* ── 状态机 ─────────────────────────────────────────────── */
 function setPhase(phase) {
   state.phase = phase;
@@ -233,6 +377,8 @@ function setPhase(phase) {
  */
 function resetDesk() {
   stopTicker();
+  stopStreaming();
+  hideLivebar();
   state.levels = [];
   state.durationMs = 0;
   state.blob = null;
@@ -273,14 +419,29 @@ function resetDraft() {
   state.recordId = '';
   state.originalText = undefined;
   state.dirty = false;
+  // 转写之后长出来的那几样也要跟着清 —— 否则上一段的译文 / 关键词 / 说话人会
+  // 挂在新录的空白稿子上，看着像「这段的翻译」，其实对的是上一段
+  state.segments = [];
+  state.speakers = null;
+  state.speakerNames = {};
+  state.keywords = [];
+  state.translation = null;
+  state.keywordsNote = '';
+  state.keywordsTone = '';
+  state.translateNote = '';
+  state.translateTone = '';
+  state.sourceLanguage = '';
   el.editor.value = '';
   el.draftBadge.hidden = true;
-  el.newSession.hidden = true;
   el.savedState.textContent = '';
   el.factModel.textContent = '—';
   el.factSaved.textContent = '—';
   updateCharCount();
+  // 「开一条新的」由 updateDraftButtons 统一管（稿子空了它就自己藏起来）——
+  // 这里不要再单独设一次，两处各管一半就会再次出现「某个状态下按钮不见了」
   updateDraftButtons();
+  renderAllPanes();
+  switchTab('text');
 }
 
 /**
@@ -327,6 +488,8 @@ async function startRecording() {
     return;
   }
   state.levels = [];
+  // 先把「要不要边说边识别」告诉录音器 —— 它要在拿到麦克风那一刻就决定挂不挂那一路采样
+  recorder.setStreaming(state.streamOn && state.live);
   setPhase('starting');
   notice('正在开麦克风……浏览器会在地址栏附近问你要权限，点「允许」。');
   const ok = await recorder.start();
@@ -336,15 +499,25 @@ async function startRecording() {
   }
   setPhase('recording');
   startTicker();
+  startStreaming();
   el.factAudio.textContent = '正在录…';
-  notice('正在录音。说完再按一次那颗键停止 —— 停下来的那一刻就开始转写。', '');
+  notice(
+    state.streamOn && state.live
+      ? '正在录音，边说边出字（预览）。说完按一次那颗键停止，停下会用整段音频再转一遍得到最终稿。'
+      : '正在录音。说完再按一次那颗键停止 —— 停下来的那一刻就开始转写。',
+    ''
+  );
 }
 
 async function stopRecording() {
   if (state.phase !== 'recording') return;
   stopTicker();
+  // 先停掉实时预览（它的分段请求可能还有一段在飞，结果会被丢掉，无所谓）
+  const live = state.stream;
+  stopStreaming();
   const out = await recorder.stop();
   if (!out || !out.blob.size) {
+    el.livebar.hidden = true;
     setPhase('error');
     notice('这一段没录到声音（0 字节）。检查麦克风是不是静音了，再试一次。', 'error');
     return;
@@ -354,7 +527,10 @@ async function stopRecording() {
   state.source = 'mic';
   state.rawBlob = out.blob;
   state.rawMime = out.mime || out.blob.type || 'audio/webm';
-  await prepareAndTranscribe();
+  const streamNote = live && (live.chunks || live.failed)
+    ? `实时预览出了 ${live.chunks} 段${live.failed ? `（${live.failed} 段没成）` : ''}，现在用整段音频生成最终稿`
+    : '';
+  await prepareAndTranscribe(streamNote);
 }
 
 /**
@@ -364,11 +540,19 @@ async function stopRecording() {
  * webm/opus，而这个网关对 webm 是 0/6 全挂（见 js/recorder.js 里 UPLOAD_FORMAT 的说明）。
  * 所以转换放在**发请求之前**，不能让每个 Chrome 用户都先失败一次再重试。
  */
-async function prepareAndTranscribe() {
+async function prepareAndTranscribe(streamNote = '') {
   if (!state.rawBlob) return;
   setPhase('transcribing');
   notice('正在把录音转成 16kHz WAV……');
   noticeMain('');
+
+  // 实时预览那一条先别藏：让它挂着，用户知道「刚才听到的字还在，只是要出定稿了」
+  if (!el.livebar.hidden) {
+    el.livebarTag.textContent = '定稿中';
+    el.livebar.dataset.tone = 'final';
+    el.liveText.dataset.tone = 'final';
+  }
+  if (streamNote) noticeMain(streamNote + '……', '');
 
   const prepared = await prepareAudio(state.rawBlob);
   state.blob = prepared.blob;
@@ -426,7 +610,8 @@ function handleTranscribeError(err) {
 
 /** 转写成功：把文字放进稿子，并且已经变成留档里的一条 */
 async function applyTranscript(result) {
-  state.recordId = result.record ? result.record.id : '';
+  const record = result.record || {};
+  state.recordId = record.id || '';
   // 原稿：用来判断「改过没有」。留档里也存着这一份（record.originalText）
   state.originalText = result.text || '';
   state.langName = result.languageName || '';
@@ -437,6 +622,20 @@ async function applyTranscript(result) {
   el.draftBadge.hidden = true;
   updateCharCount();
   updateDraftButtons();
+
+  // 转写一起带回来的那几样（服务端已经写进留档了，这里只是摆到界面上）
+  state.segments = record.segments || result.segments || [];
+  state.speakers = record.speakers || result.speakers || null;
+  state.keywords = record.keywords || [];
+  state.translation = record.translation || null;
+  state.speakerNames = record.speakerNames || {};
+  state.sourceLanguage = record.detectedLanguage || result.detectedLanguage || record.language || result.language || '';
+  state.keywordsNote = '';
+  state.keywordsTone = '';
+  state.translateNote = '';
+  state.translateTone = '';
+  hideLivebar();
+  renderAllPanes();
 
   el.factAudio.textContent = `${(state.kind || 'wav').toUpperCase()} · ${formatTime(state.durationMs)} · ${formatBytes(
     state.blob ? state.blob.size : 0
@@ -467,6 +666,342 @@ async function applyTranscript(result) {
   }
   refreshHistoryCount();
   if (state.historyOpen) loadHistory();
+
+  // 识别完自动翻译：用户开着这个开关就接着做（不去动 page 上的稿子，只换页签）
+  if (state.autoTranslate && state.translateTo && state.live && !state.offline && state.recordId) {
+    await runTranslate({ auto: true });
+  }
+}
+
+function hideLivebar() {
+  el.livebar.hidden = true;
+  el.livebar.dataset.tone = '';
+  el.liveText.dataset.tone = '';
+  el.liveText.textContent = '';
+  state.liveText = '';
+}
+
+/* ── 页签：转写稿 / 译文 / 关键词 / 说话人 / 字幕 ──────────────── */
+function switchTab(name) {
+  const panes = ['text', 'translation', 'keywords', 'speakers', 'subtitle'];
+  const target = panes.includes(name) ? name : 'text';
+  state.tab = target;
+  for (const tab of el.tabs) {
+    const on = tab.dataset.tab === target;
+    tab.setAttribute('aria-selected', on ? 'true' : 'false');
+    tab.tabIndex = on ? 0 : -1;
+    const pane = $(`pane-${tab.dataset.tab}`);
+    if (pane) pane.hidden = !on;
+  }
+}
+
+/** 五个页签的角标一起刷新（有内容的才亮，没内容的不占地方） */
+function refreshTabBadges() {
+  const set = (id, text) => {
+    const node = $(id);
+    if (!node) return;
+    node.hidden = !text;
+    node.textContent = text || '';
+  };
+  set('tab-text-badge', state.editorChars ? `${state.editorChars}` : '');
+  set('tab-translation-badge', state.translation ? state.translation.toName || state.translation.to : '');
+  set('tab-keywords-badge', state.keywords.length ? `${state.keywords.length}` : '');
+  set('tab-speakers-badge', state.speakers && state.speakers.speakers ? `${state.speakers.speakers.length} 人` : '');
+  set('tab-subtitle-badge', state.segments.length ? `${state.segments.length} 条` : '');
+}
+
+/** 把所有面板按当前数据重画一遍（换稿子 / 载入留档 / 改完之后都走这里） */
+function renderAllPanes() {
+  state.editorChars = charsOf(el.editor.value);
+  renderTranslation();
+  renderKeywords();
+  renderSpeakers();
+  renderSubtitle();
+  refreshTabBadges();
+}
+
+/* ── 译文 ─────────────────────────────────────────────────── */
+function renderTranslation() {
+  const t = state.translation;
+  el.translationText.value = t ? t.text : '';
+  el.translationCount.textContent = `${charsOf(el.translationText.value)} 字`;
+  const has = Boolean(el.translationText.value.trim());
+  el.translationCopy.disabled = !has;
+  el.translationDownload.disabled = !has;
+  el.translateRun.disabled = !charsOf(el.editor.value) || !state.live;
+  el.translateRun.textContent = has ? '重新翻译' : '翻译';
+
+  // 「这条译文是拿哪一版稿子翻的」——稿子后来改长了，译文就对不上了，得说出来
+  const stale = Boolean(t && t.sourceChars && Math.abs(el.editor.value.length - t.sourceChars) > Math.max(12, t.sourceChars * 0.08));
+  if (!state.live) {
+    el.translationNote.textContent = '没接入模型：翻译要用对话模型（配好 Key 重启服务就行）。';
+    el.translationNote.dataset.tone = 'warn';
+  } else if (!has) {
+    el.translationNote.textContent = el.editor.value.trim()
+      ? '还没有译文。选好目标语言，按「翻译」（或者在录音台上把「自动翻译」打开，以后识别完自动翻）。'
+      : '';
+    el.translationNote.dataset.tone = '';
+  } else if (stale) {
+    el.translationNote.textContent = '稿子后来又改过，这份译文可能对不上 —— 按「重新翻译」再翻一次。';
+    el.translationNote.dataset.tone = 'warn';
+  } else {
+    el.translationNote.textContent = `译成${t.toName || t.to}${t.model ? ` · 用 ${t.model}` : ''}${t.at ? ` · ${whenText(t.at)}` : ''}`;
+    el.translationNote.dataset.tone = '';
+  }
+  // 上一次调用失败留下的那句话：它比上面那些「常态说明」更要紧，盖上去
+  if (state.translateNote) {
+    el.translationNote.textContent = state.translateNote;
+    el.translationNote.dataset.tone = state.translateTone || 'error';
+  }
+  el.translationState.textContent = has ? (t && t.at ? `${whenText(t.at)} 翻的` : '') : '';
+}
+
+/** 调一次翻译（自动 / 手动都走这里） */
+async function runTranslate({ auto = false } = {}) {
+  const text = el.editor.value;
+  // 注意这里是 state.translateTo（语言代码），不是 el.translateTo（那个下拉框本身）
+  const to = state.translateTo;
+  if (!text.trim() || !to) return;
+  if (!state.live) return;
+  const button = el.translateRun;
+  const before = button.textContent;
+  button.disabled = true;
+  button.textContent = '正在翻译…';
+  el.translationNote.textContent = '正在翻译……这一步要等对话模型，几秒到十几秒。';
+  el.translationNote.dataset.tone = '';
+  try {
+    const out = await api.enrich({ text, want: ['translate'], to, from: state.sourceLanguage, recordId: state.recordId });
+    applyEnrich(out);
+    if (out.translate && out.translate.ok) {
+      // 不抢用户当前看的页签：译文好了就在页签角标上写「英语」+ 一句吐司。
+      // 自动翻译尤其不能抢 —— 用户正盯着转写稿核对字呢，被换走会以为稿子没了。
+      toast(out.translate.same ? (out.translate.note || '原稿就是这种语言，没翻') : '译文好了', '');
+    } else {
+      state.translateNote = (out.translate && out.translate.message) || '翻译没成';
+      state.translateTone = 'error';
+      toast('翻译没成 —— 看译文页签里那句话', 'error', 4200);
+    }
+  } catch (err) {
+    state.translateNote = `翻译失败：${err.message}`;
+    state.translateTone = 'error';
+    toast(err.message, 'error', 4200);
+  } finally {
+    button.textContent = before;
+    renderTranslation();
+  }
+}
+
+/* ── 关键词 ───────────────────────────────────────────────── */
+function renderKeywords() {
+  const box = el.keywordList;
+  box.innerHTML = '';
+  const items = Array.isArray(state.keywords) ? state.keywords : [];
+  if (!items.length) {
+    const p = document.createElement('p');
+    p.className = 'cue__note';
+    p.textContent = state.live
+      ? '还没有关键词。转完稿子按「提取关键词」，对话模型会把最重要的词挑出来。'
+      : '没接入模型：关键词提取要用对话模型（配好 Key 重启服务就行）。';
+    box.appendChild(p);
+  } else {
+    for (const item of items) {
+      const chip = document.createElement('span');
+      chip.className = 'chip';
+      chip.dataset.weight = item.weight >= 8 ? 'high' : item.weight >= 5 ? 'mid' : 'low';
+      const word = document.createElement('span');
+      word.textContent = item.word;
+      const weight = document.createElement('span');
+      weight.className = 'chip__weight';
+      weight.textContent = String(item.weight);
+      weight.title = `重要程度 ${item.weight} / 10（越高的越要紧）`;
+      chip.appendChild(word);
+      chip.appendChild(weight);
+      box.appendChild(chip);
+    }
+  }
+  el.keywordsCopy.disabled = !items.length;
+  el.keywordsRun.disabled = !charsOf(el.editor.value) || !state.live;
+  if (state.keywordsNote) {
+    el.keywordsNote.textContent = state.keywordsNote;
+    el.keywordsNote.dataset.tone = state.keywordsTone || '';
+  }
+}
+
+async function runKeywords() {
+  const text = el.editor.value;
+  if (!text.trim() || !state.live) return;
+  const button = el.keywordsRun;
+  button.disabled = true;
+  const before = button.textContent;
+  button.textContent = '正在提取…';
+  state.keywordsNote = '正在让对话模型抽关键词……';
+  state.keywordsTone = '';
+  renderKeywords();
+  try {
+    const out = await api.enrich({ text, want: ['keywords'], recordId: state.recordId });
+    applyEnrich(out);
+    if (out.keywords && out.keywords.ok) {
+      state.keywordsNote = out.keywords.note || '';
+      state.keywordsTone = '';
+      toast(`抽到 ${out.keywords.items.length} 个关键词`);
+    } else {
+      state.keywordsNote = (out.keywords && out.keywords.message) || '关键词没抽出来';
+      state.keywordsTone = 'error';
+      toast('关键词没抽出来 —— 看页签里那句话', 'error', 4200);
+    }
+  } catch (err) {
+    state.keywordsNote = `提取失败：${err.message}`;
+    state.keywordsTone = 'error';
+    toast(err.message, 'error', 4200);
+  } finally {
+    button.textContent = before === '正在提取…' ? '提取关键词' : before;
+    renderKeywords();
+  }
+}
+
+/** 把 /api/enrich 的回执落到界面上（服务端已经把结果写回留档了） */
+function applyEnrich(out) {
+  const record = out.record || null;
+  if (out.translate && out.translate.ok && out.translate.text) {
+    state.translateNote = '';
+    state.translateTone = '';
+    state.translation = record && record.translation
+      ? record.translation
+      : { text: out.translate.text, to: out.translate.to, toName: out.translate.toName, model: out.translate.model, sourceChars: el.editor.value.length, at: new Date().toISOString() };
+  }
+  if (out.keywords && out.keywords.ok) {
+    state.keywords = record && record.keywords ? record.keywords : out.keywords.items;
+  }
+  if (record) {
+    state.segments = record.segments || state.segments;
+    state.speakers = record.speakers || state.speakers;
+    state.speakerNames = record.speakerNames || state.speakerNames;
+  }
+  renderAllPanes();
+}
+
+/* ── 说话人 ───────────────────────────────────────────────── */
+function speakerLabel(id) {
+  return state.speakerNames[id] || id;
+}
+
+function renderSpeakers() {
+  const box = el.speakerTurns;
+  box.innerHTML = '';
+  const data = state.speakers;
+  const turns = data && Array.isArray(data.turns) ? data.turns : [];
+  if (!turns.length) {
+    const p = document.createElement('p');
+    p.className = 'cue__note';
+    p.textContent = state.segments.length
+      ? '这条没有分出说话人。'
+      : '没有分句时间戳，分不了说话人 —— 只有 whisper-1 会返回分句，把模型换成 whisper-1 重转一次就有。';
+    box.appendChild(p);
+  } else {
+    for (const turn of turns) {
+      const row = document.createElement('div');
+      row.className = 'turn';
+      row.dataset.speaker = turn.speaker;
+      const side = document.createElement('div');
+      side.className = 'turn__side';
+      // 名字可改：把「说话人 1」改成「张工」，改完就存进留档
+      const name = document.createElement('input');
+      name.type = 'text';
+      name.className = 'turn__name';
+      name.value = speakerLabel(turn.speaker);
+      name.dataset.speaker = turn.speaker;
+      name.setAttribute('aria-label', `给 ${speakerLabel(turn.speaker)} 改个名字`);
+      name.title = '点一下可以改名（改完存进留档）';
+      name.addEventListener('change', () => renameSpeaker(turn.speaker, name.value));
+      const time = document.createElement('span');
+      time.className = 'turn__time';
+      time.textContent = formatTime(turn.start * 1000);
+      side.appendChild(name);
+      side.appendChild(time);
+      const text = document.createElement('p');
+      text.className = 'turn__text';
+      text.textContent = turn.text;
+      row.appendChild(side);
+      row.appendChild(text);
+      box.appendChild(row);
+    }
+  }
+  el.speakersCopy.disabled = !turns.length;
+  el.speakersBadge.hidden = !data;
+  el.speakersNote.textContent = data
+    ? `${data.note || ''}${data.note ? '。' : ''}按音高和停顿推的，不是声纹识别；名字可以直接改，改完存进留档。`
+    : '';
+  el.speakersNote.dataset.tone = data && data.confidence === 'weak' ? 'warn' : '';
+}
+
+async function renameSpeaker(id, value) {
+  const name = String(value || '').trim().slice(0, 24);
+  const next = Object.assign({}, state.speakerNames);
+  if (name && name !== `说话人 ${id.slice(1)}`) next[id] = name;
+  else delete next[id];
+  state.speakerNames = next;
+  renderSpeakers();
+  if (!state.recordId) return;
+  try {
+    await api.patchHistory(state.recordId, { speakerNames: next });
+  } catch (err) {
+    toast(`名字没存上：${err.message}`, 'error', 4200);
+  }
+}
+
+/* ── 字幕 ─────────────────────────────────────────────────── */
+function renderSubtitle() {
+  const box = el.subtitleCues;
+  box.innerHTML = '';
+  const id = state.recordId;
+  const cues = Array.isArray(state.segments) ? state.segments : [];
+  if (cues.length) {
+    for (const cue of cues) {
+      const row = document.createElement('div');
+      row.className = 'cue';
+      const time = document.createElement('span');
+      time.className = 'cue__time';
+      time.textContent = `${clockOf(cue.start)} → ${clockOf(cue.end)}`;
+      const text = document.createElement('span');
+      text.className = 'cue__text';
+      text.textContent = cue.text;
+      row.appendChild(time);
+      row.appendChild(text);
+      box.appendChild(row);
+    }
+  } else {
+    const p = document.createElement('p');
+    p.className = 'cue__note';
+    p.textContent = el.editor.value.trim()
+      ? '这条没有时间戳（只有 whisper-1 会返回分句）。导出的时间轴会按字数平均估 —— 能看，但别拿它对帧。'
+      : '转完稿子这里会列出每条字幕的时间范围。';
+    box.appendChild(p);
+  }
+  const usable = Boolean(id) && Boolean(el.editor.value.trim());
+  for (const [node, format] of [[el.subtitleSrt, 'srt'], [el.subtitleVtt, 'vtt']]) {
+    if (!node) continue;
+    node.href = usable ? api.subtitleUrl(id, format) : '#';
+    node.setAttribute('aria-disabled', usable ? 'false' : 'true');
+    node.dataset.disabled = usable ? '' : '1';
+  }
+  if (!usable) {
+    el.subtitleNote.textContent = '先转写一段，才有字幕可下。';
+    el.subtitleNote.dataset.tone = '';
+  } else if (cues.length) {
+    el.subtitleNote.textContent = `共 ${cues.length} 条字幕，时间轴来自 whisper 的分句时间戳（真的，不是估的）。下载 .srt 或 .vtt。`;
+    el.subtitleNote.dataset.tone = '';
+  } else {
+    el.subtitleNote.textContent = '这条没有时间戳 —— 导出的时间轴是按字数平均估的，能看，但别拿它对帧。';
+    el.subtitleNote.dataset.tone = 'warn';
+  }
+}
+
+/** 秒 → 0:02.3 这种给人看的短时间 */
+function clockOf(seconds) {
+  const total = Math.max(0, Number(seconds) || 0);
+  const m = Math.floor(total / 60);
+  const s = total - m * 60;
+  return `${m}:${s.toFixed(1).padStart(4, '0')}`;
 }
 
 /* ── 稿子：编辑即保存 ───────────────────────────────────── */
@@ -479,6 +1014,18 @@ function updateDraftButtons() {
   el.copyText.disabled = !hasText;
   el.downloadText.disabled = !hasText;
   el.saveEdit.disabled = !hasText || !state.dirty;
+  /**
+   * 「开一条新的」：**稿子里有字就该在**。
+   *
+   * 这个判据是被用户报回来的问题改的：以前它只在「从留档载入一条」之后才出现
+   * （藏在 loadRecordIntoEditor 里），于是——刚录完、正看着稿子的时候反而没有，
+   * 想新开一条只能去按录音键。那不是「新开」，那是接着录。
+   * 判据不该由「稿子是从哪儿来的」决定，只看「现在有没有东西要清」。
+   *
+   * 收在这里（而不是各处自己设）是因为：只要稿子有内容，无论是录来的、
+   * 拖进来的、载入的、还是手打的，都要走 updateDraftButtons —— 一个判据一处写。
+   */
+  el.newSession.hidden = !hasText;
 }
 
 function onEditorInput() {
@@ -834,6 +1381,14 @@ async function onHistoryClick(ev) {
         state.recordId = '';
         el.factSaved.textContent = '—';
         el.savedState.textContent = '';
+        // 记录没了，它带出来的那些分析结果也一起清 —— 留着一份挂在这儿的译文 /
+        // 关键词 / 说话人，用户会以为「删了但还看得见」，那是另一句谎话
+        state.segments = [];
+        state.speakers = null;
+        state.speakerNames = {};
+        state.keywords = [];
+        state.translation = null;
+        renderAllPanes();
       }
       toast('已删除');
       await loadHistory();
@@ -912,6 +1467,19 @@ function loadRecordIntoEditor(record) {
   el.draftBadge.hidden = !record.edited;
   updateCharCount();
   updateDraftButtons();
+  // 这一条留档当时做出来的那几样，一起摆回去
+  state.segments = record.segments || [];
+  state.speakers = record.speakers || null;
+  state.speakerNames = record.speakerNames || {};
+  state.keywords = record.keywords || [];
+  state.translation = record.translation || null;
+  state.sourceLanguage = record.detectedLanguage || record.language || '';
+  state.keywordsNote = '';
+  state.keywordsTone = '';
+  state.translateNote = '';
+  state.translateTone = '';
+  renderAllPanes();
+  switchTab('text');
   el.factModel.textContent = record.offline ? '离线演示引擎（不是真识别）' : record.model || '—';
   el.factSaved.textContent = whenText(record.createdAt);
   el.factAudio.textContent = record.audio
@@ -924,7 +1492,6 @@ function loadRecordIntoEditor(record) {
   state.source = record.source || 'mic';
   notice('改完停下就自动存 —— 改的是这一条，不会新开。', '');
   noticeMain('');
-  el.newSession.hidden = false;
 }
 
 /* ── 音频文件上传 ───────────────────────────────────────── */
@@ -976,19 +1543,76 @@ async function copyText(text) {
 }
 
 function downloadText() {
-  const text = el.editor.value;
-  if (!text.trim()) return;
-  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+  downloadNamed(el.editor.value, null);
+}
+
+/** 把一段文字存成 .txt 下载下来（转写稿和译文共用） */
+function downloadNamed(text, filename) {
+  const value = String(text == null ? '' : text);
+  if (!value.trim()) return;
+  const blob = new Blob([value], { type: 'text/plain;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
   a.href = url;
-  a.download = `转写-${stamp}.txt`;
+  a.download = filename || `转写-${stamp}.txt`;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 2000);
   toast('已下载');
+}
+
+/* ── 录音选项 ─────────────────────────────────────────────── */
+function setStreamOn(on) {
+  // 离线演示引擎给的是固定占位文字，边说边识别会滚出一串一模一样的假句子 —— 所以离线时不给开
+  const usable = Boolean(state.live);
+  state.streamOn = Boolean(on) && usable;
+  el.streamToggle.disabled = !usable;
+  el.streamToggle.setAttribute('aria-pressed', state.streamOn ? 'true' : 'false');
+  localStorage.setItem(STORE_KEY.stream, state.streamOn ? '1' : '0');
+  recorder.setStreaming(state.streamOn);
+  updateOptionsHint();
+}
+
+function updateOptionsHint() {
+  if (!state.live) {
+    el.optionsHint.textContent = '没接入模型：边说边识别和自动翻译都用不了（先配好 Key 再重启服务）。';
+    return;
+  }
+  const target = state.targets.find((t) => t.code === state.translateTo);
+  const parts = [];
+  if (state.streamOn) parts.push('边说边出字（预览，停下会重转一次定稿）');
+  if (state.autoTranslate && target) parts.push(`识别完自动翻成${target.name}`);
+  el.optionsHint.textContent = parts.length ? parts.join('；') : '识别完只给转写稿，不自动翻译';
+}
+
+/* ── 译文编辑：改完也自动存（和正文同一个套路） ─────────────── */
+function onTranslationInput() {
+  el.translationCount.textContent = `${charsOf(el.translationText.value)} 字`;
+  el.translationState.textContent = '正在存…';
+  el.translationState.dataset.tone = '';
+  if (state.translateTimer) clearTimeout(state.translateTimer);
+  state.translateTimer = setTimeout(saveTranslationEdit, 900);
+}
+
+async function saveTranslationEdit() {
+  if (state.translateTimer) {
+    clearTimeout(state.translateTimer);
+    state.translateTimer = 0;
+  }
+  const text = el.translationText.value;
+  if (!state.recordId || !state.translation || !text.trim()) return;
+  const next = Object.assign({}, state.translation, { text });
+  try {
+    const out = await api.patchHistory(state.recordId, { translation: next });
+    state.translation = out.record.translation || next;
+    el.translationState.textContent = `已保存 ${whenText(out.record.updatedAt).replace('今天 ', '')}`;
+    el.translationState.dataset.tone = '';
+  } catch (err) {
+    el.translationState.textContent = `没存上：${err.message}`;
+    el.translationState.dataset.tone = 'warn';
+  }
 }
 
 /* ── 引擎状态 ───────────────────────────────────────────── */
@@ -1007,6 +1631,7 @@ function fillHealth(health) {
       'warn'
     );
   }
+  updateOptionsHint();
 }
 
 /* ── 装配 ───────────────────────────────────────────────── */
@@ -1053,6 +1678,66 @@ function bind() {
     toast(ok ? '已复制' : '这个环境不让复制，手动选中再 Ctrl+C 吧', ok ? '' : 'error');
   });
   el.downloadText.addEventListener('click', downloadText);
+
+  /* ── 页签 ── */
+  el.tabBar.addEventListener('click', (ev) => {
+    const tab = ev.target.closest('.tab');
+    if (tab && tab.dataset.tab) switchTab(tab.dataset.tab);
+  });
+
+  /* ── 录音选项 ── */
+  el.streamToggle.addEventListener('click', () => {
+    if (el.streamToggle.disabled) return;
+    setStreamOn(el.streamToggle.getAttribute('aria-pressed') !== 'true');
+  });
+  el.autoTranslate.addEventListener('change', () => {
+    state.autoTranslate = el.autoTranslate.value === '1';
+    localStorage.setItem(STORE_KEY.autoTranslate, state.autoTranslate ? '1' : '0');
+    updateOptionsHint();
+  });
+
+  /* ── 译文 ── */
+  el.translateTo.addEventListener('change', () => {
+    state.translateTo = el.translateTo.value;
+    localStorage.setItem(STORE_KEY.translateTo, state.translateTo);
+    updateOptionsHint();
+    renderTranslation();
+  });
+  el.translateRun.addEventListener('click', () => runTranslate());
+  el.translationCopy.addEventListener('click', async () => {
+    const ok = await copyText(el.translationText.value);
+    toast(ok ? '已复制译文' : '这个环境不让复制，手动选中再 Ctrl+C 吧', ok ? '' : 'error');
+  });
+  el.translationDownload.addEventListener('click', () => {
+    downloadNamed(el.translationText.value, `译文-${state.translateTo || 'out'}.txt`);
+  });
+  el.translationText.addEventListener('input', onTranslationInput);
+
+  /* ── 关键词 / 说话人 ── */
+  el.keywordsRun.addEventListener('click', runKeywords);
+  el.keywordsCopy.addEventListener('click', async () => {
+    const words = state.keywords.map((k) => k.word).join('、');
+    const ok = await copyText(words);
+    toast(ok ? '已复制关键词' : '这个环境不让复制，手动选中再 Ctrl+C 吧', ok ? '' : 'error');
+  });
+  el.speakersCopy.addEventListener('click', async () => {
+    const lines = (state.speakers && state.speakers.turns ? state.speakers.turns : [])
+      .map((t) => `${speakerLabel(t.speaker)}：${t.text}`)
+      .join('\n');
+    const ok = await copyText(lines);
+    toast(ok ? '已复制对白' : '这个环境不让复制，手动选中再 Ctrl+C 吧', ok ? '' : 'error');
+  });
+  // 字幕的两个下载键在没内容时是 aria-disabled（<a> 没有 disabled，
+  // 用 pointer-events 挡一下，同时给人一句说明）
+  for (const link of [el.subtitleSrt, el.subtitleVtt]) {
+    if (!link) continue;
+    link.addEventListener('click', (ev) => {
+      if (link.dataset.disabled === '1') {
+        ev.preventDefault();
+        toast('还没有可下载的字幕 —— 先转写一段', 'error');
+      }
+    });
+  }
 
   el.newSession.addEventListener('click', () => {
     // 稿子那一侧
@@ -1181,6 +1866,36 @@ function cacheEls() {
     verifyModel: $('verify-model'),
     engine: $('engine'),
     toast: $('toast'),
+    // 录音选项 + 边说边识别
+    streamToggle: $('stream-toggle'),
+    autoTranslate: $('auto-translate'),
+    optionsHint: $('options-hint'),
+    livebar: $('livebar'),
+    livebarTag: $('livebar-tag'),
+    liveText: $('live-text'),
+    // 页签与四个新面板
+    tabs: Array.from(document.querySelectorAll('.tab')),
+    tabBar: document.querySelector('.tabs'),
+    translateTo: $('translate-to'),
+    translationText: $('translation-text'),
+    translationCount: $('translation-count'),
+    translationState: $('translation-state'),
+    translationNote: $('translation-note'),
+    translateRun: $('translate-run'),
+    translationCopy: $('translation-copy'),
+    translationDownload: $('translation-download'),
+    keywordList: $('keyword-list'),
+    keywordsRun: $('keywords-run'),
+    keywordsCopy: $('keywords-copy'),
+    keywordsNote: $('keywords-note'),
+    speakerTurns: $('speaker-turns'),
+    speakersCopy: $('speakers-copy'),
+    speakersNote: $('speakers-note'),
+    speakersBadge: $('speakers-badge'),
+    subtitleCues: $('subtitle-cues'),
+    subtitleNote: $('subtitle-note'),
+    subtitleSrt: $('subtitle-srt'),
+    subtitleVtt: $('subtitle-vtt'),
   });
 }
 
@@ -1196,17 +1911,47 @@ async function init() {
   }
 
   try {
-    const [health, { languages }] = await Promise.all([api.health(), api.languages()]);
+    const [health, { languages, targets }] = await Promise.all([api.health(), api.languages()]);
     fillHealth(health);
     fillLanguages(languages);
+    fillTranslateTargets(targets || languages.filter((l) => l.code));
     await loadModels();
     await refreshHistoryCount();
   } catch (err) {
     notice(`连不上本地服务（${err.message}）。确认 node server.js 还开着。`, 'error');
   }
 
+  // 记着的偏好摆回去
+  state.autoTranslate = localStorage.getItem(STORE_KEY.autoTranslate) !== '0';
+  el.autoTranslate.value = state.autoTranslate ? '1' : '0';
+  const savedTo = localStorage.getItem(STORE_KEY.translateTo);
+  if (savedTo && state.targets.some((t) => t.code === savedTo)) {
+    state.translateTo = savedTo;
+    el.translateTo.value = savedTo;
+  }
+  setStreamOn(localStorage.getItem(STORE_KEY.stream) === '1');
+
   setPhase('idle');
+  switchTab('text');
+  renderAllPanes();
   el.editor.disabled = false;
+}
+
+/** 翻译的目标语言下拉框（和识别语言同一张表，去掉「自动检测」） */
+function fillTranslateTargets(targets) {
+  const select = el.translateTo;
+  select.innerHTML = '';
+  state.targets = Array.isArray(targets) ? targets : [];
+  for (const lang of state.targets) {
+    const option = document.createElement('option');
+    option.value = lang.code;
+    option.textContent = lang.name;
+    select.appendChild(option);
+  }
+  // 默认翻成英文：这个工具的界面是中文，最常要的就是「中文 → 英文」
+  const saved = localStorage.getItem(STORE_KEY.translateTo);
+  state.translateTo = (saved && state.targets.some((t) => t.code === saved) && saved) || (state.targets.some((t) => t.code === 'en') ? 'en' : (state.targets[0] && state.targets[0].code) || '');
+  select.value = state.translateTo;
 }
 
 init();

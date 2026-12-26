@@ -38,6 +38,9 @@ for (const file of files) {
       AI_FORCE_OFFLINE: '',
       AI_FORCE_MOCK: '',
       AI_TRANSCRIBE_MODEL: '',
+      AI_CHAT_MODEL: '',
+      AI_CHAT_TRIES: '',
+      AI_CHAT_TIMEOUT_MS: '',
     }),
   });
   if (out.status !== 0) failed += 1;

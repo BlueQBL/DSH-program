@@ -2,16 +2,30 @@
  * 拾音 · 语音转写台 —— 浏览器录音（js/recorder.js）
  *
  * 录音这件事**全在浏览器里做**，用的是浏览器自带的 MediaRecorder，不装任何库。
- * 这个文件只负责三件事：
+ * 这个文件负责这几件事：
  *
  *   1. 把「浏览器支持吗 / 为什么不能用」讲清楚（checkSupport）
- *   2. 起停一段录音，并且顺手把麦克风的音量算出来给界面画波形（createRecorder）
- *   3. 万一上游不认浏览器给的格式，把它在本地转成 16kHz 单声道 WAV（blobToWav）
+ *   2. 起停一段录音，顺手把麦克风的音量算出来给界面画波形（createRecorder）
+ *   3. 「边说边识别」要的**没压缩过的采样**（createRecorder 里的 PCM 那一路）
+ *   4. 万一上游不认浏览器给的格式，把它在本地转成 16kHz 单声道 WAV（blobToWav）
  *
- * 第 3 条不是多余的：Chrome / Firefox 给的是 audio/webm;codecs=opus，
+ * 第 4 条不是多余的：Chrome / Firefox 给的是 audio/webm;codecs=opus，
  * Safari 给的是 audio/mp4。whisper 官方两种都收，但中转平台的透传千奇百怪，
  * 真撞上「不认 webm」的时候，总不能让用户重录一遍 —— 本地解码一下转成 WAV 再发，
  * 代价只是一次 decodeAudioData 和几行字节搬运。
+ *
+ * ── 第 3 条为什么要另开一路 ──────────────────────────────────
+ *
+ * MediaRecorder 只吐「已经压好的块」（webm / mp4），拿到手是没法往中间切的 ——
+ * 想每 2 秒把刚说的那段发去转写，就必须有**能随便切片**的采样。
+ * 所以再从同一个麦克风流上挂一个 ScriptProcessor，攒 16kHz 单声道的 Float32。
+ *
+ * 用 ScriptProcessor 而不是 AudioWorklet：AudioWorklet 要多加载一个模块文件、
+ * 而且是异步的（addModule 完才知道成不成），在「点一下立刻开始录音」这条路上
+ * 多一个会失败的异步步骤不划算。ScriptProcessor 虽然被标了 deprecated，
+ * 但所有浏览器都还在支持它，而且这个场景（本地自用工具、单声道、几秒切一次）
+ * 完全不需要 Worklet 的实时性。将来它真被删了，换 Worklet 也只是把
+ * makeDownsampler 那段搬进去。
  */
 
 /**
@@ -43,6 +57,57 @@ export const MAX_SECONDS = 12 * 60;
  */
 export const UPLOAD_FORMAT = 'wav';
 const WAV_SAMPLE_RATE = 16000;
+
+/** 实时识别那一路的采样率：和上传的 WAV 一样 16kHz，省得再转一手 */
+export const PCM_RATE = WAV_SAMPLE_RATE;
+
+/**
+ * 把麦克风采样（AudioContext 的采样率，常见 44.1k / 48k）压到 16kHz。
+ *
+ * 用「盒式平均」而不是取样点跳跃：直接每 3 个点取 1 个会把高频折回来变成噪声
+ * （混叠），平均一下相当于一个最简陋的低通，对人声够用。
+ *
+ * 它是有状态的（留着上一次没用完的尾巴），所以同一个块序列必须喂给同一个实例 ——
+ * 否则每块都会差一点点，几十块之后时间轴就歪了。
+ */
+function makeDownsampler(fromRate, toRate) {
+  if (!fromRate || fromRate === toRate) return (block) => block;
+  const ratio = fromRate / toRate;
+  let carry = new Float32Array(0);
+  return (block) => {
+    const input = carry.length ? concatFloat(carry, block) : block;
+    const outLen = Math.floor(input.length / ratio);
+    const out = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i += 1) {
+      const start = Math.floor(i * ratio);
+      const end = Math.min(input.length, Math.floor((i + 1) * ratio));
+      let sum = 0;
+      let n = 0;
+      for (let j = start; j < end; j += 1) {
+        sum += input[j];
+        n += 1;
+      }
+      out[i] = n ? sum / n : 0;
+    }
+    carry = input.slice(Math.floor(outLen * ratio));
+    return out;
+  };
+}
+
+function concatFloat(a, b) {
+  const out = new Float32Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+/** 一段采样的均方根 —— 判「这段里到底有没有人在说话」 */
+export function rmsOf(samples) {
+  if (!samples || !samples.length) return 0;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
+  return Math.sqrt(sum / samples.length);
+}
 
 /** 是不是 webm（EBML 头 1A 45 DF A3）—— 网关唯一明确不吃的那个格式 */
 export async function looksLikeWebm(blob) {
@@ -129,6 +194,42 @@ export function createRecorder({ onLevel = () => {}, onError = () => {}, onAutoS
   let autoStopTimer = null;
   let discardNext = false;
 
+  /* ── 实时识别那一路：不给「压好的块」，给能随便切的采样 ── */
+  let wantPcm = false;
+  let pcmNode = null;
+  let pcmSink = null;
+  let downsampler = null;
+  let pcmBlocks = []; // { start, data } —— start 是「第几个采样」，不是时间
+  let pcmTotal = 0;
+
+  function pushPcm(block) {
+    if (!block || !block.length) return;
+    pcmBlocks.push({ start: pcmTotal, data: block });
+    pcmTotal += block.length;
+  }
+
+  /** 取 [fromSample, toSample) 这一段采样 —— 一个块一个块抄出来 */
+  function pcmRange(fromSample, toSample) {
+    const from = Math.max(0, Math.floor(fromSample || 0));
+    const to = Math.min(pcmTotal, Math.floor(toSample == null ? pcmTotal : toSample));
+    if (to <= from) return new Float32Array(0);
+    const out = new Float32Array(to - from);
+    for (const block of pcmBlocks) {
+      const end = block.start + block.data.length;
+      if (end <= from || block.start >= to) continue;
+      const s = Math.max(from, block.start);
+      const e = Math.min(to, end);
+      out.set(block.data.subarray(s - block.start, e - block.start), s - from);
+    }
+    return out;
+  }
+
+  function clearPcm() {
+    pcmBlocks = [];
+    pcmTotal = 0;
+    downsampler = null;
+  }
+
   /** 麦克风电平（RMS）→ 0..1 */
   function readLevel() {
     if (!analyser) return 0;
@@ -151,6 +252,23 @@ export function createRecorder({ onLevel = () => {}, onError = () => {}, onAutoS
     rafId = 0;
     if (autoStopTimer) clearTimeout(autoStopTimer);
     autoStopTimer = null;
+    if (pcmNode) {
+      try {
+        pcmNode.onaudioprocess = null;
+        pcmNode.disconnect();
+      } catch {
+        /* 已经断了 */
+      }
+    }
+    if (pcmSink) {
+      try {
+        pcmSink.disconnect();
+      } catch {
+        /* 已经断了 */
+      }
+    }
+    pcmNode = null;
+    pcmSink = null;
     if (stream) {
       stream.getTracks().forEach((t) => {
         try {
@@ -200,6 +318,24 @@ export function createRecorder({ onLevel = () => {}, onError = () => {}, onAutoS
       return mime;
     },
 
+    /** 要不要准备「边说边识别」那一路采样（要在 start 之前设） */
+    setStreaming(flag) {
+      wantPcm = Boolean(flag);
+    },
+
+    /** 已经攒了多少秒的采样（实时识别靠它算「上一块发到哪了」） */
+    get pcmSeconds() {
+      return pcmTotal / PCM_RATE;
+    },
+
+    /** 有没有可用的采样（浏览器没给 AudioContext 时是 false） */
+    get hasPcm() {
+      return Boolean(pcmNode) || pcmTotal > 0;
+    },
+
+    /** 取一段采样，拿去切片做实时识别 */
+    pcmRange,
+
     async start() {
       if (recorder && recorder.state === 'recording') return;
       const support = checkSupport();
@@ -223,6 +359,7 @@ export function createRecorder({ onLevel = () => {}, onError = () => {}, onAutoS
       }
 
       // 波形：把同一个流再接到分析器上
+      clearPcm();
       try {
         const Ctx = window.AudioContext || window.webkitAudioContext;
         audioCtx = new Ctx();
@@ -231,9 +368,28 @@ export function createRecorder({ onLevel = () => {}, onError = () => {}, onAutoS
         analyser.fftSize = 1024;
         analyser.smoothingTimeConstant = 0.6;
         source.connect(analyser);
+
+        // 实时识别要的那一路（只有打开了才建 —— 关着的时候不该白烧 CPU）
+        if (wantPcm) {
+          downsampler = makeDownsampler(audioCtx.sampleRate, PCM_RATE);
+          pcmNode = audioCtx.createScriptProcessor(4096, 1, 1);
+          pcmNode.onaudioprocess = (ev) => {
+            const input = ev.inputBuffer.getChannelData(0);
+            // 必须 copy：这个 buffer 下一帧就被浏览器复用了
+            pushPcm(downsampler(new Float32Array(input)));
+          };
+          // 静音收尾：ScriptProcessor 只有连到 destination 才会跑，
+          // 但真让它出声就成了自己放自己 —— 用一个 0 增益的增益节点当「地线」
+          pcmSink = audioCtx.createGain();
+          pcmSink.gain.value = 0;
+          source.connect(pcmNode);
+          pcmNode.connect(pcmSink);
+          pcmSink.connect(audioCtx.destination);
+        }
       } catch {
-        // 拿不到波形不影响录音本身 —— 只是没有眼睛了，照样能录
+        // 拿不到波形 / 拿不到采样都不影响录音本身 —— 只是没有眼睛、也没法边说边识别
         analyser = null;
+        pcmNode = null;
       }
 
       chunks = [];
@@ -455,6 +611,17 @@ export async function prepareAudio(blob, options = {}) {
       note: `没能在本地转成 WAV（${(err && err.message) || err}），按原格式发出去试试`,
     };
   }
+}
+
+/**
+ * 把一段 16kHz 单声道采样包成 WAV Blob —— 实时识别的分块用这个。
+ *
+ * 为什么分块也要包 WAV，而不是把 MediaRecorder 的 webm 块直接发：
+ * 那个网关对 webm 是 0/6 全挂（见 UPLOAD_FORMAT 上面的实测说明），
+ * 而我们手上的采样本来就是 16k 单声道，包个 44 字节的头就是 WAV，几乎不要钱。
+ */
+export function wavFromPcm(samples, rate = PCM_RATE) {
+  return new Blob([encodeWav(samples, rate || PCM_RATE)], { type: 'audio/wav' });
 }
 
 /* ── 显示用的小格式化 ─────────────────────────────────────── */
