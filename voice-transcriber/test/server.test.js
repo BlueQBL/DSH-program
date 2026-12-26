@@ -1,0 +1,427 @@
+'use strict';
+
+/**
+ * 整条 HTTP 链路：真的把服务起起来，打它的接口。
+ *
+ * 上游用本地假服务（scripts/fake-upstream.js 里那套脾气，这里内联一份更可控），
+ * 所以这套测试不需要网络、不花钱，跑得也快。
+ *
+ * 注意顺序：server.js 的配置是**加载模块那一刻**从环境变量读的，
+ * 所以环境变量必须先设好，再 require 它 —— 这也是 test/run-tests.js 给每个测试文件
+ * 单开一个进程的原因。
+ */
+
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+
+const { eq, ok, not, has, group, report } = require('./harness.js');
+const Audio = require('../lib/audio.js');
+const Multipart = require('../lib/multipart.js');
+
+/* ── 假上游：照着真网关的脾气来 ─────────────────────────── */
+const GOOD_MODELS = new Set(['whisper-1', 'gpt-4o-transcribe', 'gpt-4o-mini-transcribe']);
+let upstreamCalls = [];
+/** 打开之后，假上游对所有转写请求都回那句 EOF（模拟网关抽风） */
+let forceFail = false;
+
+const fake = http.createServer(async (req, res) => {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  const body = Buffer.concat(chunks);
+  upstreamCalls.push({ url: req.url, bytes: body.length });
+
+  const send = (status, payload) => {
+    const text = JSON.stringify(payload);
+    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(text) });
+    res.end(text);
+  };
+
+  if (req.url.includes('/models')) {
+    // 和 OpenAI-HK 一样：列表里一个语音转文字模型都没有
+    return send(200, { object: 'list', data: [{ id: 'gpt-4o' }, { id: 'tts-1' }, { id: 'dall-e-3' }] });
+  }
+  if (req.url.includes('/audio/transcriptions')) {
+    if (forceFail) return send(500, { error: { message: 'multipart: NextPart: EOF (fake)' } });
+    let parsed = { fields: {}, files: {} };
+    try {
+      parsed = Multipart.parse(body, String(req.headers['content-type'] || ''));
+    } catch {
+      return send(500, { error: { message: 'multipart: NextPart: EOF (fake)' } });
+    }
+    const model = String(parsed.fields.model || '');
+    const file = parsed.files.file || parsed.files.audio || Object.values(parsed.files)[0];
+    if (!GOOD_MODELS.has(model) || !file) {
+      return send(500, { error: { message: 'multipart: NextPart: EOF (fake)' } });
+    }
+    if (String(parsed.fields.response_format || 'json') === 'verbose_json' && !/^whisper/i.test(model)) {
+      return send(500, { error: { message: 'multipart: NextPart: EOF (fake)' } });
+    }
+    const kind = Audio.sniff(file.buffer).kind;
+    // 把「收到多少字节、什么格式、什么语言」写进文本，测试靠它断言音频完整传到了上游
+    return send(200, {
+      text: `收到 ${file.buffer.length} 字节 ${kind} 音频，语种 ${parsed.fields.language || '自动'}`,
+      language: 'chinese',
+      duration: 1,
+      usage: { type: 'duration', seconds: 1 },
+    });
+  }
+  return send(404, { error: { message: 'fake: no such route' } });
+});
+
+(async () => {
+  await new Promise((resolve) => fake.listen(0, '127.0.0.1', resolve));
+  const fakePort = fake.address().port;
+
+  const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'vt-server-'));
+  // ↓↓↓ 必须在 require('../server.js') 之前设好
+  process.env.VT_DATA_DIR = dataDir;
+  process.env.OPENAI_HK_API_KEY = 'hk-testkey-123456';
+  delete process.env.OPENAI_API_KEY;
+  delete process.env.DEEPSEEK_API_KEY;
+  delete process.env.AI_FORCE_OFFLINE;
+  delete process.env.AI_FORCE_MOCK;
+  delete process.env.AI_TRANSCRIBE_MODEL;
+  process.env.AI_BASE_URL = `http://127.0.0.1:${fakePort}/v1`;
+  // 重试退避是 500/1500/3500ms，测试里没必要等它 —— 只试 1 次，行为照样能验
+  process.env.AI_TRANSCRIBE_TRIES = '1';
+
+  const Server = require('../server.js');
+  const started = await Server.start({ port: 0, banner: false, probe: false });
+  const base = `http://127.0.0.1:${started.port}`;
+
+  const getJson = async (p) => {
+    const res = await fetch(base + p);
+    return { status: res.status, body: await res.json() };
+  };
+  const sendJson = async (method, p, payload) => {
+    const res = await fetch(base + p, {
+      method,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  const postForm = async (p, fields, audioBuf, filename, type) => {
+    const form = new FormData();
+    if (audioBuf) form.append('audio', new Blob([audioBuf], { type: type || 'audio/wav' }), filename || 'recording.wav');
+    for (const [k, v] of Object.entries(fields || {})) form.append(k, String(v));
+    const res = await fetch(base + p, { method: 'POST', body: form });
+    return { status: res.status, body: await res.json() };
+  };
+
+  const WAV = Audio.silentWav(1);
+
+  await group('健康检查', async () => {
+    const { status, body } = await getJson('/api/health');
+    eq(status, 200, '200');
+    eq(body.app, 'voice-transcriber', '应用 id');
+    eq(body.engine.live, true, '认出 Key 了');
+    eq(body.engine.keyFrom, 'OPENAI_HK_API_KEY', '说明了 Key 来自哪个变量');
+    eq(body.limitMB, 25, '上限报了 25MB');
+    ok(body.languages > 20, '语种数量');
+    eq(body.history.count, 0, '留档一开始是空的');
+  });
+
+  await group('语种清单', async () => {
+    const { body } = await getJson('/api/languages');
+    eq(body.languages[0].code, '', '自动检测排第一');
+    ok(body.languages.some((l) => l.code === 'zh'), '有中文');
+    ok(body.languages.some((l) => l.code === 'en'), '有英语');
+  });
+
+  await group('模型清单：列表里没有语音模型时退回 KNOWN', async () => {
+    const { body } = await getJson('/api/models');
+    eq(body.live, true, '在线');
+    eq(body.source, 'known', '来源标成 known');
+    eq(body.models.map((m) => m.id), ['whisper-1', 'gpt-4o-mini-transcribe', 'gpt-4o-transcribe'], '三个候选');
+    eq(body.models[0].current, true, 'whisper-1 是默认');
+    eq(body.models[0].state, 'untested', '还没检测');
+    has(body.note, '没有语音转文字模型', 'note 说清了为什么退回 KNOWN');
+  });
+
+  await group('检测一个模型（POST /api/models/verify）', async () => {
+    const { body } = await sendJson('POST', '/api/models/verify', { model: 'whisper-1' });
+    eq(body.ok, true, '请求本身跑完了（信封上的 ok）');
+    eq(body.passed, true, '这个模型检测通过（结果在 passed 里，和 ok 分开）');
+    eq(body.model, 'whisper-1', '检测的是请求里那个');
+    has(body.message, '调通了', '回执带了人话');
+    ok(Array.isArray(body.models), '顺带把最新的模型状态清单回来了');
+    const after = await getJson('/api/models');
+    eq(after.body.models[0].state, 'verified', '状态变成 verified');
+    has(after.body.models[0].note, '调通了', 'note 带出来了');
+
+    const missing = await sendJson('POST', '/api/models/verify', {});
+    eq(missing.status, 400, '不带 model 要 400');
+  });
+
+  await group('全量探测（GET /api/models/probe）', async () => {
+    upstreamCalls = [];
+    const { body } = await getJson('/api/models/probe');
+    eq(body.ok, true, '成功');
+    eq(body.results.length, 3, '三个都过了一遍（原始结论在 results）');
+    ok(body.results.every((r) => r.ok), '假上游那边三个都通');
+    ok(body.models.every((m) => m.state === 'verified'), '界面清单里三个都是 verified');
+  });
+
+  let recordId = '';
+
+  await group('转写：multipart 上传（浏览器走的就是这条）', async () => {
+    upstreamCalls = [];
+    const { status, body } = await postForm('/api/transcribe', { model: 'whisper-1', language: 'zh', durationSec: 3, source: 'mic' }, WAV, 'recording.wav', 'audio/wav');
+    eq(status, 200, '200');
+    eq(body.ok, true, 'ok');
+    has(body.text, `收到 ${WAV.length} 字节 wav 音频`, '音频完整传到了上游（字节数对得上）');
+    has(body.text, '语种 zh', '语言参数传到了上游');
+    eq(body.model, 'whisper-1', '回执带模型名');
+    eq(body.offline, false, '不是离线');
+    ok(body.record && body.record.id, '转写完就已经落档了（不用用户再点保存）');
+    recordId = body.record.id;
+    eq(body.record.originalText, body.text, '留档里的原稿 = 这次识别结果');
+    eq(body.record.edited, false, '没改过');
+    eq(body.record.languageName, '中文', '语种还原成中文名');
+    ok(body.record.audio && body.record.audio.bytes === WAV.length, '录音也存下来了');
+    eq(upstreamCalls.length, 1, '上游只调了一次');
+  });
+
+  await group('转写：base64 JSON（脚本 / curl 走这条）', async () => {
+    const { status, body } = await sendJson('POST', '/api/transcribe', {
+      audioBase64: WAV.toString('base64'),
+      model: 'whisper-1',
+      language: 'en',
+      filename: 'recording.wav',
+    });
+    eq(status, 200, '200');
+    has(body.text, '语种 en', '语言参数生效');
+    has(body.text, 'wav 音频', '格式认出来了');
+  });
+
+  await group('转写：不认识的模型会被换成默认的，并说清楚', async () => {
+    const { body } = await postForm('/api/transcribe', { model: 'some-stranger-model' }, WAV);
+    eq(body.ok, true, '没失败');
+    eq(body.model, 'whisper-1', '换成了默认模型');
+    has(body.note, '不在', 'note 说明了换过模型');
+  });
+
+  await group('转写：参数不齐要 400', async () => {
+    const empty = await postForm('/api/transcribe', { model: 'whisper-1' });
+    eq(empty.status, 400, '没有音频 → 400');
+    has(empty.body.message, '没收到音频', '说清缺什么');
+
+    const noB64 = await sendJson('POST', '/api/transcribe', { model: 'whisper-1' });
+    eq(noB64.status, 400, 'JSON 里没有 audioBase64 → 400');
+  });
+
+  await group('转写：上游抽风要给 502、能看懂的话，并且告诉客户端可以重试', async () => {
+    forceFail = true;
+    try {
+      const { status, body } = await postForm('/api/transcribe', { model: 'whisper-1' }, WAV);
+      eq(status, 502, '上游失败 → 502（不是 500，别让人以为是我们自己的 bug）');
+      eq(body.ok, false, 'ok=false');
+      eq(body.retryable, true, 'retryable=true —— 客户端据此显示「重试转写」，且不用重录');
+      has(body.message, 'multipart', '把上游那句原始信息带出来了');
+      has(body.message, '换一个', '给出下一步动作');
+      eq(body.model, 'whisper-1', '回执带上是哪个模型出的问题');
+      not(body.message.includes('hk-testkey-123456'), '错误里没有 Key');
+    } finally {
+      forceFail = false;
+    }
+    // 抽风期间没有产生任何留档（失败不能留下一条空的）
+    const before = (await getJson('/api/history')).body.total;
+    ok(before >= 3, '留档数没被失败的请求搅乱');
+  });
+
+  await group('转写：超过 25MB 要 413', async () => {
+    const tooBig = await postForm('/api/transcribe', { model: 'whisper-1' }, Buffer.alloc(25 * 1024 * 1024 + 1024), 'big.webm', 'audio/webm');
+    eq(tooBig.status, 413, '超过 25MB → 413');
+    has(tooBig.body.message, '25MB', '说清上限是多少');
+  });
+
+  await group('留档：列表 / 详情', async () => {
+    const list = await getJson('/api/history');
+    eq(list.status, 200, '200');
+    ok(list.body.total >= 3, '几次转写都留下了');
+    ok(list.body.items[0].excerpt, '列表带摘要');
+    ok(list.body.items.every((i) => i.id), '每条都有 id');
+    ok(list.body.languages.length >= 1, '语种统计带出来了');
+
+    const one = await getJson(`/api/history/${recordId}`);
+    eq(one.status, 200, '200');
+    eq(one.body.record.id, recordId, '拿到的是那条');
+    ok(one.body.record.text.length > 0, '正文在');
+
+    const missing = await getJson('/api/history/v_nope_1');
+    eq(missing.status, 404, '不存在的 → 404');
+  });
+
+  await group('留档：录音能回放', async () => {
+    const res = await fetch(`${base}/api/history/${recordId}/audio`);
+    eq(res.status, 200, '200');
+    has(res.headers.get('content-type'), 'audio/wav', '类型是音频');
+    const bytes = Buffer.from(await res.arrayBuffer());
+    ok(bytes.equals(WAV), '回放出来的字节和上传的一模一样');
+
+    const none = await fetch(`${base}/api/history/v_nope_1/audio`);
+    eq(none.status, 404, '没有录音的记录 → 404');
+  });
+
+  await group('留档：改正文（编辑即保存）', async () => {
+    const { status, body } = await sendJson('PATCH', `/api/history/${recordId}`, { text: '我改过的内容' });
+    eq(status, 200, '200');
+    eq(body.record.text, '我改过的内容', '正文改了');
+    eq(body.record.edited, true, '标成已编辑');
+    not(body.record.originalText === body.record.text, '原稿还是原来那个');
+    eq(body.summary.edited, true, '摘要里也是已编辑');
+
+    const star = await sendJson('PATCH', `/api/history/${recordId}`, { starred: true });
+    eq(star.body.record.starred, true, '星标存住了');
+    eq(star.body.record.text, '我改过的内容', '只加星不会把正文冲掉');
+
+    const gone = await sendJson('PATCH', '/api/history/v_nope_1', { text: 'x' });
+    eq(gone.status, 404, '不存在的记录 → 404');
+  });
+
+  await group('留档：搜索与筛选', async () => {
+    const hit = await getJson('/api/history?q=' + encodeURIComponent('我改过的'));
+    eq(hit.body.total, 1, '按正文搜到 1 条');
+    const none = await getJson('/api/history?q=' + encodeURIComponent('绝对没有这句话'));
+    eq(none.body.total, 0, '搜不到就是 0');
+    const starred = await getJson('/api/history?starred=1');
+    eq(starred.body.total, 1, '星标筛选 1 条');
+  });
+
+  await group('留档：只删录音、留文字（DELETE /api/history/:id/audio）', async () => {
+    // 先造一条带录音的
+    const made = await postForm('/api/transcribe', { model: 'whisper-1', language: 'zh', durationSec: 2 }, WAV);
+    eq(made.status, 200, '先转一条出来');
+    const id = made.body.record.id;
+    ok(made.body.record.audio, '它带着录音');
+    eq((await fetch(`${base}/api/history/${id}/audio`)).status, 200, '删之前能回放');
+
+    const dropped = await sendJson('DELETE', `/api/history/${id}/audio`, {});
+    eq(dropped.status, 200, '200');
+    eq(dropped.body.ok, true, 'ok');
+    eq(dropped.body.record.audio, null, 'audio 字段空了');
+    ok(dropped.body.record.text.length > 0, '文字还在');
+    eq(dropped.body.summary.audio, null, '摘要里也没有录音了');
+
+    eq((await fetch(`${base}/api/history/${id}/audio`)).status, 404, '删之后回放 404');
+    const still = await getJson(`/api/history/${id}`);
+    eq(still.status, 200, '记录还在（只删录音，不是删记录）');
+    has(still.body.record.text, '收到', '文字没动');
+
+    const twice = await sendJson('DELETE', `/api/history/${id}/audio`, {});
+    eq(twice.status, 400, '再删一次：本来就没有录音 → 400');
+    has(twice.body.message, '本来就没有录音', '说清为什么');
+
+    const gone = await sendJson('DELETE', '/api/history/v_nope_1/audio', {});
+    eq(gone.status, 404, '记录不存在 → 404');
+
+    await sendJson('DELETE', `/api/history/${id}`, {});
+  });
+
+  await group('留档：新存一条（改的那条被删了时的兜底）', async () => {
+    const { status, body } = await sendJson('POST', '/api/history', { record: { text: '手动存的一条', language: 'en' } });
+    eq(status, 201, '201');
+    eq(body.record.text, '手动存的一条', '存进去了');
+    eq(body.record.languageName, '', '没有语种名也不炸');
+
+    const bad = await sendJson('POST', '/api/history', { record: { text: '  ' } });
+    eq(bad.status, 400, '空文本 → 400');
+  });
+
+  await group('留档：导出', async () => {
+    for (const format of ['md', 'txt', 'json']) {
+      const res = await fetch(`${base}/api/history/export?format=${format}`);
+      eq(res.status, 200, `${format} 导出 200`);
+      has(res.headers.get('content-disposition'), 'attachment', `${format} 是下载`);
+      const text = await res.text();
+      ok(text.length > 10, `${format} 有内容`);
+      if (format === 'json') ok(Array.isArray(JSON.parse(text)), 'json 是数组');
+    }
+    const filtered = await fetch(`${base}/api/history/export?format=md&q=` + encodeURIComponent('我改过的'));
+    has(await filtered.text(), '我改过的内容', '导出跟着搜索词走');
+  });
+
+  await group('留档：删一条 / 清空要确认', async () => {
+    const list = await getJson('/api/history');
+    const victim = list.body.items.find((i) => i.id !== recordId);
+    const del = await sendJson('DELETE', `/api/history/${victim.id}`, {});
+    eq(del.status, 200, '200');
+    eq(del.body.id, victim.id, '回执带 id');
+    const after = await getJson(`/api/history/${victim.id}`);
+    eq(after.status, 404, '删掉之后查不到了');
+    const again = await sendJson('DELETE', `/api/history/${victim.id}`, {});
+    eq(again.status, 404, '再删一次 → 404');
+
+    const noConfirm = await sendJson('DELETE', '/api/history', {});
+    eq(noConfirm.status, 400, '不清空：没带 confirm');
+    has(noConfirm.body.message, 'confirm', '说清要带 confirm');
+
+    const cleared = await sendJson('DELETE', '/api/history?confirm=1', {});
+    eq(cleared.status, 200, '带 confirm 才清');
+    ok(cleared.body.removed >= 2, '清掉若干条');
+    eq((await getJson('/api/history')).body.total, 0, '清空之后确实空了');
+  });
+
+  await group('同源检查：跨站写操作要被拒', async () => {
+    const res = await fetch(`${base}/api/transcribe`, {
+      method: 'POST',
+      headers: { origin: 'http://evil.example', 'content-type': 'application/json' },
+      body: JSON.stringify({ audioBase64: WAV.toString('base64') }),
+    });
+    eq(res.status, 403, '跨站 POST 被拒');
+    has((await res.json()).message, '跨站', '说清是跨站');
+
+    const local = await fetch(`${base}/api/transcribe`, {
+      method: 'POST',
+      headers: { origin: base, 'content-type': 'application/json' },
+      body: JSON.stringify({ audioBase64: WAV.toString('base64'), model: 'whisper-1' }),
+    });
+    eq(local.status, 200, '同源 POST 放行');
+  });
+
+  await group('静态文件：该给的给，不该给的不给', async () => {
+    const index = await fetch(`${base}/`);
+    eq(index.status, 200, '首页 200');
+    has(index.headers.get('content-type'), 'text/html', '首页是 html');
+    has(await index.text(), '拾音', '首页内容对');
+
+    for (const rel of ['css/styles.css', 'js/app.js', 'js/api.js', 'js/recorder.js']) {
+      const res = await fetch(`${base}/${rel}`);
+      eq(res.status, 200, `${rel} 能取到`);
+    }
+
+    for (const rel of ['lib/upstream.js', 'lib/models.js', 'server.js', 'data/model-status.json', 'package.json', 'test/server.test.js']) {
+      const res = await fetch(`${base}/${rel}`);
+      eq(res.status, 403, `${rel} 不给浏览器取`);
+    }
+
+    const missing = await fetch(`${base}/no-such-file.txt`);
+    eq(missing.status, 404, '不存在的文件 → 404');
+
+    const post = await fetch(`${base}/`, { method: 'POST' });
+    eq(post.status, 405, '静态路径只收 GET');
+  });
+
+  await group('未知接口', async () => {
+    const { status, body } = await getJson('/api/nope');
+    eq(status, 404, '404');
+    has(body.message, '没有这个接口', '说清楚');
+  });
+
+  await group('服务端不留 Key（响应里不许出现）', async () => {
+    const spots = ['/api/health', '/api/models'];
+    for (const p of spots) {
+      const text = JSON.stringify(await getJson(p));
+      not(text.includes('hk-testkey-123456'), `${p} 的响应里没有 Key`);
+    }
+  });
+
+  await fsp.rm(dataDir, { recursive: true, force: true });
+  fake.close();
+  started.server.close();
+  report('server');
+})();

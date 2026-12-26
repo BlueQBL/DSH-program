@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>拾音 · 语音转写台</title>
+<meta name="description" content="语音转文字工具：浏览器内直接录音（MediaRecorder，不装任何库），支持多语种识别，转写结果可编辑、可回放、自动存进留档，并把平台上真正能语音转文字的模型筛出来逐个检测可用性。">
+<meta name="color-scheme" content="light">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23e9edf0'/%3E%3Crect x='4' y='6' width='24' height='20' fill='%23151c22'/%3E%3Cg stroke='%23a8431f' stroke-width='1.6' stroke-linecap='round'%3E%3Cpath d='M8 16h1.5M12 12v8M15 14v4M18 10v12M21 13v6M24 15.5v1'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+<a class="skip" href="#desk">跳到录音台</a>
+
+<header class="masthead">
+  <div class="brand">
+    <span class="brand__name">拾音</span>
+    <span class="brand__sub">语音转写台</span>
+  </div>
+
+  <div class="masthead__controls">
+    <label class="picker" id="lang-picker">
+      <span class="picker__label">语言</span>
+      <select id="lang-select" aria-label="选择录音的语言" aria-describedby="lang-hint">
+        <option value="">自动检测</option>
+      </select>
+    </label>
+
+    <label class="picker picker--model" id="model-picker">
+      <span class="picker__label">模型</span>
+      <select id="model-select" aria-label="选择转写模型" disabled>
+        <option value="">正在检测…</option>
+      </select>
+    </label>
+    <button type="button" class="ghost-btn ghost-btn--slim" id="verify-model" title="用 1 秒静音探针实测这个模型（约 0.0001 美元）">
+      检测
+    </button>
+
+    <span class="engine" id="engine" title="当前转写方式">正在连接…</span>
+
+    <span class="masthead__sep" aria-hidden="true"></span>
+
+    <button type="button" class="ghost-btn" id="open-history" aria-haspopup="dialog">
+      留档<span class="ghost-btn__count" id="history-count">0</span>
+    </button>
+  </div>
+</header>
+
+<main class="desk" id="desk">
+
+  <!-- ── 录音台 ───────────────────────────────────────────── -->
+  <section class="recorder" aria-label="录音台">
+    <div class="recorder__head">
+      <h1 class="recorder__title">录音台</h1>
+      <p class="recorder__hint" id="lang-hint">没有选语言时，模型自己判断说的是哪种话</p>
+    </div>
+
+    <!--
+      磁带窗：整个页面的眼睛。
+      它同时是三样东西 —— 麦克风有没有听见（波形）、录了多久（计时）、
+      现在是什么状态（静止 / 录音 / 正在转写），所以它占的地方最大。
+    -->
+    <div class="tape" id="tape" data-phase="idle">
+      <div class="tape__window">
+        <canvas class="tape__wave" id="wave" aria-hidden="true"></canvas>
+        <div class="tape__overlay">
+          <span class="tape__state" id="rec-state">待机</span>
+          <span class="tape__timer" id="timer" role="timer" aria-live="off">0:00</span>
+        </div>
+        <p class="tape__placeholder" id="tape-placeholder">按下面那颗键开始录音</p>
+      </div>
+      <div class="tape__meter" aria-hidden="true">
+        <span class="tape__reel" id="reel"></span>
+        <span class="tape__reel tape__reel--right"></span>
+      </div>
+    </div>
+
+    <div class="recorder__bar">
+      <button type="button" class="rec" id="rec-key" aria-describedby="rec-hint">
+        <span class="rec__dot" aria-hidden="true"></span>
+        <span class="rec__label" id="rec-label">按下录音</span>
+        <span class="rec__kbd">Ctrl + M</span>
+      </button>
+
+      <div class="recorder__aside">
+        <button type="button" class="link-btn" id="pick-file">或者拖一个音频文件进来</button>
+        <input type="file" id="file-input" accept="audio/*" hidden>
+        <button type="button" class="link-btn" id="retry-transcribe" hidden>重试转写</button>
+        <button type="button" class="link-btn" id="discard-audio" hidden>丢弃这段录音</button>
+      </div>
+    </div>
+
+    <p class="notice" id="rec-hint" role="status" aria-live="polite">
+      录音只在这台机器上处理：声音从麦克风进浏览器，直接发给你配置的转写模型，服务端不留副本之外的东西。
+    </p>
+
+    <dl class="facts" id="facts">
+      <div class="fact">
+        <dt>这段录音</dt>
+        <dd id="fact-audio">还没有录音</dd>
+      </div>
+      <div class="fact">
+        <dt>谁转的</dt>
+        <dd id="fact-model">—</dd>
+      </div>
+      <div class="fact">
+        <dt>写进留档</dt>
+        <dd id="fact-saved">—</dd>
+      </div>
+    </dl>
+  </section>
+
+  <!-- ── 转写稿 ───────────────────────────────────────────── -->
+  <section class="draft" aria-label="转写稿">
+    <div class="sheet">
+      <div class="sheet__tab">
+        转写稿
+        <span class="sheet__badge" id="draft-badge" hidden>已编辑</span>
+      </div>
+      <div class="sheet__body">
+        <label class="sheet__label" for="editor">识别出来的文字（可以直接改）</label>
+        <textarea id="editor" rows="14" spellcheck="false"
+          placeholder="按左边那颗键开始录音。转完的文字会出现在这里，改完自动存进留档。"
+          aria-describedby="editor-foot"></textarea>
+      </div>
+      <div class="sheet__foot" id="editor-foot">
+        <span class="sheet__count" id="char-count">0 字</span>
+        <span class="sheet__saved" id="saved-state" aria-live="polite"></span>
+      </div>
+    </div>
+
+    <div class="draft__bar">
+      <div class="draft__actions">
+        <button type="button" class="btn btn--ghost" id="copy-text" disabled>复制</button>
+        <button type="button" class="btn btn--ghost" id="download-text" disabled>下载 .txt</button>
+        <button type="button" class="btn btn--primary" id="save-edit" disabled>保存修改</button>
+      </div>
+      <button type="button" class="link-btn" id="new-session" hidden>开一条新的</button>
+    </div>
+
+    <p class="notice" id="notice" role="status" aria-live="polite"></p>
+  </section>
+</main>
+
+<!-- ── 留档抽屉 ───────────────────────────────────────────── -->
+<div class="scrim" id="scrim" hidden></div>
+<aside class="drawer" id="history-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" hidden>
+  <header class="drawer__head">
+    <h2 class="drawer__title" id="drawer-title">转写留档</h2>
+    <button type="button" class="icon-btn" id="close-history" aria-label="关闭留档">×</button>
+  </header>
+
+  <div class="drawer__tools">
+    <input type="search" id="history-search" class="search" placeholder="搜标题或正文…" aria-label="搜索留档">
+    <select id="history-filter" class="search search--select" aria-label="按语言筛选">
+      <option value="">全部语言</option>
+    </select>
+  </div>
+
+  <div class="drawer__exports">
+    <span class="drawer__exports-label">导出</span>
+    <a class="link-btn" id="export-md" href="/api/history/export?format=md" download>Markdown</a>
+    <a class="link-btn" id="export-txt" href="/api/history/export?format=txt" download>纯文本</a>
+    <a class="link-btn" id="export-json" href="/api/history/export?format=json" download>JSON</a>
+    <span class="drawer__spacer"></span>
+    <button type="button" class="link-btn link-btn--danger" id="clear-history">清空</button>
+  </div>
+
+  <div class="drawer__body" id="history-list"></div>
+</aside>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
